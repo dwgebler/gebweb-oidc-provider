@@ -48,13 +48,14 @@ it finds everything else by itself.
 | `issuer` | required | This site's address |
 | `clients` | required | A list of clients, or a `ClientStore` to load them from a table |
 | `keys` | required | `encryptionSecrets`, and other `KeyRing` options |
+| `metadataClients` | off | Accept [clients that describe themselves](#mcp-clients) |
 | `scopes` | `openid` | What clients may be allowed to ask for |
 | `claims` | email | `func(user, scopes)`, returning a dict of what clients learn about a user |
 | `permissions` | built in | Scopes to the words users see, such as `{"orders": "See your orders"}` |
 | `views` | built in | Templates to use for the pages below |
 | `loginPath`, `homePath` | `/auth/login`, `/` | Your login page, and where users go if they decide not to sign out |
 
-`accessTokenSeconds`, `idTokenSeconds`, `refreshTokenSeconds`, `sessionSeconds` and `transport` are passed on to
+`accessTokenSeconds`, `idTokenSeconds`, `refreshTokenSeconds`, `sessionSeconds`, `transport` and `publicTransport` are passed on to
 `geblang-oidc-provider`, whose README explains them, the client options and the keys.
 
 Call `gebweb.useJobs` before adding the plugin if you use a job queue. Logout notices then go through it, with its retries. Without one
@@ -83,6 +84,22 @@ Access ends by itself when:
 
 Call `plugin.forgetUser(id)` when you delete a user, and `plugin.disconnect(id)` to end all access at another time.
 
+## MCP clients
+
+MCP clients such as Claude Code and VS Code can sign in without being registered. To accept them, add:
+
+```gb
+"metadataClients": {
+    "scopes": ["openid", "email"],
+    "resources": ["https://mcp.example.com"],
+},
+```
+
+`scopes` and `resources` are what any such client may ask for. Anyone can be one, so users are asked every time, and see the website the
+client comes from. To accept only some websites, add `"allows": func(string host): bool { return host == "claude.ai"; }`. The README of
+`geblang-oidc-provider` has the details. The provider reads each client's website when someone opens `/oauth2/authorize`, so limit
+that route at your proxy.
+
 ## Pages
 
 To use your own template for a page, name it in `views`, such as `{"consent": "consent.html"}`. Every page gets `title` and `csrf`.
@@ -90,14 +107,15 @@ Forms must include the hidden `_csrf` field, and send `decision` as `allow` or `
 
 | View | Gets | Form |
 |---|---|---|
-| `consent` | `clientName`, `permissions`, `scopes`, `resource`, `returnTo`, `email`, `request` | `POST /oauth2/consent` with `request`, `decision` |
+| `consent` | `clientName`, `clientHost`, `unverified`, `permissions`, `scopes`, `resource`, `returnTo`, `email`, `request` | `POST /oauth2/consent` with `request`, `decision` |
 | `device` | `code`, `error` | `POST /device` with `user_code` |
 | `deviceConfirm` | `code`, `clientName`, `permissions`, `scopes`, `resource`, `email` | `POST /device/answer` with `user_code`, `decision` |
 | `logout` | `request` | `POST /oauth2/logout/confirm` with `request`, `decision` |
 | `apps` | `apps`, each with `clientId`, `name`, `permissions`, `scopes`, `resource`, `since` | `POST /auth/apps/remove` with `client_id` |
 | `message` | `message` | none |
 
-On your consent page, keep the client's name, `returnTo` and `email` visible. On `deviceConfirm`, keep the warning that a code someone
+On your consent page, keep the client's name, `returnTo` and `email` visible. If `clientHost` is not empty, the client is not registered: show
+that host. If `unverified` is true, warn that a program on the user's computer will get the access. On `deviceConfirm`, keep the warning that a code someone
 else sent must not be approved.
 
 ## Going live

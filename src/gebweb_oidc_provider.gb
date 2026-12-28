@@ -4,6 +4,7 @@ import datetime;
 import db;
 import geboidc.clients as clients;
 import geboidc.keys as keys;
+import geboidc.metadata as metadata;
 import geboidc.provider as provider;
 import geboidc.requests as requests;
 import gebweb;
@@ -31,7 +32,10 @@ const list<string> OPTIONS = [
     "refreshTokenSeconds",
     "sessionSeconds",
     "transport",
+    "publicTransport",
+    "metadataClients",
 ];
+const list<string> METADATA_OPTIONS = ["scopes", "resources", "allows", "cacheSeconds"];
 /* Handed to geboidc's Provider as they are. */
 const list<string> PASSED = [
     "issuer",
@@ -41,6 +45,7 @@ const list<string> PASSED = [
     "refreshTokenSeconds",
     "sessionSeconds",
     "transport",
+    "publicTransport",
 ];
 const dict<string, string> PERMISSIONS = {
     "openid": "Know who you are",
@@ -89,6 +94,9 @@ class LogoutJob {
  *
  * - `issuer`: this site's address, such as "https://id.example.com".
  * - `clients`: a list of `geboidc.clients.Client`, or a `ClientStore`.
+ * - `metadataClients`: also accept clients that describe themselves, such as
+ *   MCP clients. Options for `geboidc.metadata.MetadataClients`: `scopes`,
+ *   `resources`, `allows` and `cacheSeconds`. Without it they are refused.
  * - `keys`: options for `geboidc.keys.KeyRing`. `encryptionSecrets` is required.
  * - `scopes`: what clients may be allowed to ask for.
  * - `claims`: `func(any user, list<string> scopes): dict<string, any>`, what
@@ -97,7 +105,7 @@ class LogoutJob {
  * - `views`: templates to use instead of the built-in pages.
  * - `loginPath`, `homePath`: default "/auth/login" and "/".
  * - `accessTokenSeconds`, `idTokenSeconds`, `refreshTokenSeconds`,
- *   `sessionSeconds`, `transport`: as for `geboidc.provider.Provider`.
+ *   `sessionSeconds`, `transport`, `publicTransport`: as for `geboidc.provider.Provider`.
  *
  * Call `gebweb.useJobs` first, if you use it, so that it delivers logout notices.
  */
@@ -109,6 +117,8 @@ export class ProviderPlugin extends gebweb.Plugin {
     string homePath;
     dict<string, any> _permissions;
     ?callable _claims;
+    /* The clients registered here. Never asks another website. */
+    any _registered;
     any _app;
     bool _queued;
 
@@ -145,9 +155,23 @@ export class ProviderPlugin extends gebweb.Plugin {
         dict<string, any> ring = ((opts["keys"] ?? {}) as dict<string, any>).copy();
         ring["store"] = storage.SqlKeyStore(connection);
         ring["clock"] = clock;
-        let known = opts["clients"] ?? null;
+        let listed = opts["clients"] ?? null;
+        any known = listed instanceof list ? clients.ClientList([client as clients.Client for client in listed as list<any>]) : listed;
+        this._registered = known;
+        let outside = opts["metadataClients"] ?? null;
+        if (outside != null) {
+            if (!(outside instanceof dict) || (outside as dict<string, any>).keys().any(func(string name): bool { return !METADATA_OPTIONS.contains(name); })) {
+                throw ValueError("ProviderPlugin: metadataClients must be a dict of ${METADATA_OPTIONS.join(", ")}");
+            }
+            known = metadata.MetadataClients({
+                ...(outside as dict<string, any>),
+                "clients": known,
+                "transport": opts["publicTransport"] ?? null,
+                "clock": clock,
+            });
+        }
         dict<string, any> settings = {
-            "clients": known instanceof list ? clients.ClientList([client as clients.Client for client in known as list<any>]) : known,
+            "clients": known,
             "keys": keys.KeyRing(ring),
             "grants": storage.SqlGrantStore(connection),
             "claims": func(string subject, list<string> scopes): any {
@@ -321,7 +345,8 @@ export class ProviderPlugin extends gebweb.Plugin {
     func apps(string userId): list<dict<string, any>> {
         list<dict<string, any>> out = [];
         for (row in this.store.consents(userId)) {
-            let client = this.site.client(row["clientId"] as string);
+            let client = (this._registered as clients.ClientStore).find(row["clientId"] as string);
+            /* Others are shown by address: anyone can choose a name. */
             row["name"] = client == null ? row["clientId"] : client.name;
             row["permissions"] = this.permissions(
                 [scope as string for scope in row["scopes"] as list<any>]

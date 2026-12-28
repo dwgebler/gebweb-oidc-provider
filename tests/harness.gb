@@ -8,11 +8,14 @@ import geboidc.clients as clients;
 import geboidc.provider as provider;
 import gebweb;
 import gebweb_oidc_provider;
+import json;
 import store;
 import web.session as session;
 
 export const string ISSUER = "https://id.example";
 export const string CALLBACK = "https://app.example/cb";
+/* A client that describes itself. */
+export const string AGENT = "https://agent.example/client.json";
 export const string SECRET = "a-client-secret-that-is-long-enough-0123456789";
 
 @Entity("accounts")
@@ -149,6 +152,17 @@ export class Wire implements transport.Transport {
     store.Store seen = store.Store();
 
     func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        if (address == AGENT) {
+            return transport.HttpReply(
+                200,
+                json.stringify({
+                    "client_id": AGENT,
+                    "client_name": "Example <Agent>",
+                    "redirect_uris": ["http://127.0.0.1:3000/callback", "https://agent.example/cb"],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                })
+            );
+        }
         if (!address.startsWith(ISSUER)) {
             this.seen.incr("notices");
             this.seen.set("notice", provider.parseForm(body)["logout_token"]);
@@ -215,6 +229,7 @@ export class Harness {
             "keys": {"encryptionSecrets": [SECRET], "algorithms": ["ES256"]},
             "scopes": ["email", "offline_access"],
             "transport": this.wire,
+            "publicTransport": this.wire,
         };
         for (name, value in opts) {
             settings[name] = value;

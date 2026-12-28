@@ -1,4 +1,5 @@
 module gebweb_oidc_provider.routes;
+import geboidc.clients as clients;
 import geboidc.errors as errors;
 import geboidc.provider as provider;
 import geboidc.requests as requests;
@@ -76,7 +77,7 @@ class Base extends gebweb.Controller {
     }
 
     func problemPage(gebweb.Request request, errors.OAuthError e): http.Response {
-        return e.redirect.isEmpty() ? this.message(request, "The app sent a request that cannot be used: ${e.message}.", 400) : this.go(e.redirect);
+        return e.redirect.isEmpty() ? this.message(request, "The app sent a request that cannot be used: ${e.message}.", e.status == 503 ? 503 : 400) : this.go(e.redirect);
     }
 }
 
@@ -253,8 +254,11 @@ class SignInController extends Base {
         if (step.kind == "redirect") {
             return this.go(step.address);
         }
+        bool ours = asked.client.registered;
         return this.page(request, "consent", {
             "clientName": asked.client.name,
+            "clientHost": ours ? "" : clients.hostOf(asked.client.id),
+            "unverified": !ours && asked.client.canBeCopied(asked.redirectUri),
             "permissions": this.plugin.permissions(asked.scopes),
             "scopes": asked.scopes,
             "resource": asked.resource,

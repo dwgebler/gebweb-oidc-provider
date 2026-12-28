@@ -401,6 +401,47 @@ class ProviderTest extends test.Test {
     }
 
     @test
+    func aClientThatDescribesItselfSignsAUserIn(): void {
+        let h = harness.Harness({"metadataClients": {"scopes": ["openid", "email"]}});
+        dict<string, any> agent = {
+            "clientId": harness.AGENT,
+            "clientSecret": null,
+            "authMethod": "none",
+            "redirectUri": "https://agent.example/cb",
+        };
+        let b = h.browser();
+        let client = h.shop(agent);
+        let login = h.signIn(client, b);
+        this.assertEquals("1", login.subject);
+        /* Asked again every time, and told where the app comes from. */
+        this.assertEquals(200, b.get(client.begin().url).status);
+        this.assertTrue(b.html.contains("Example &lt;Agent&gt;"));
+        this.assertTrue(b.html.contains("comes from <strong>agent.example</strong>"));
+        this.assertFalse(b.html.contains("a program on this computer"));
+        b.get(h.shop({...agent, "redirectUri": "http://127.0.0.1:51000/callback"}).begin().url);
+        this.assertTrue(b.html.contains("a program on this computer"));
+        b.get(h.shop().begin().url);
+        this.assertFalse(b.html.contains("not registered"));
+        b.get("/auth/apps");
+        this.assertTrue(b.html.contains(harness.AGENT));
+        this.assertFalse(b.html.contains("Agent&gt;"));
+        this.assertEquals(303, b.submit("/auth/apps/remove").status);
+        this.assertThrowsOf(func(): void {
+            client.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+        /* Off unless it is asked for. */
+        let off = harness.Harness();
+        this.assertEquals(
+            400,
+            off.browser().get("/oauth2/authorize?client_id=" + harness.AGENT).status
+        );
+        this.assertEquals(
+            false,
+            off.plugin.site.metadata()["client_id_metadata_document_supported"]
+        );
+    }
+
+    @test
     func mistakesInTheSetupAreReported(): void {
         for (message, opts in {
             "unknown option": {"issuerr": "x"},
@@ -410,6 +451,7 @@ class ProviderTest extends test.Test {
             "loginPath": {"loginPath": "//evil.example"},
             "encryptionSecrets": {"keys": {}},
             "claims must be": {"claims": "x"},
+            "metadataClients must be": {"metadataClients": {"transport": null}},
         }) {
             this.assertThrowsOf(func(): void {
                 harness.Harness(opts);
