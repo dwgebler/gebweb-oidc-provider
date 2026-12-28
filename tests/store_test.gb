@@ -107,6 +107,24 @@ class StoreTest extends test.Test {
         this.assertEquals([], s.keys());
     }
 
+    /* MySQL would treat these as one user. */
+    @test
+    func usersWhoDifferOnlyInCaseAreApart(): void {
+        let s = storage.SqlGrantStore(this.link());
+        s.start({
+            "id": "g1",
+            "clientId": "app",
+            "subject": "aBcD",
+            "session": "",
+            "offline": true,
+            "createdAt": 100,
+        });
+        let pages = storage.Store(this.link(), func(): int { return 100; });
+        pages.consent("aBcD", "app", null, ["a"]);
+        this.assertEquals([1, 0], [s.forUser(id).length() for id in ["aBcD", "abcd"]]);
+        this.assertEquals([1, 0], [pages.consents(id).length() for id in ["aBcD", "abcd"]]);
+    }
+
     @test
     func consentAndPendingRequests(): void {
         let clock = {"now": 1000};

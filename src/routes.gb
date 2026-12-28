@@ -10,6 +10,12 @@ import http;
 import url;
 
 /* How long a user has to sign in or decide. */
+const list<string> LOGOUT_PARAMETERS = [
+    "id_token_hint",
+    "client_id",
+    "post_logout_redirect_uri",
+    "state",
+];
 const int PENDING_SECONDS = 1800;
 const string EXPIRED = "This request has expired. Go back to the app and try again.";
 
@@ -67,8 +73,12 @@ class Base extends gebweb.Controller {
     }
 
     func field(gebweb.Request request, string name): string {
-        let value = provider.parseForm(request.text())[name] ?? null;
-        return value instanceof string ? value as string : "";
+        try {
+            let value = provider.parseForm(request.text())[name] ?? null;
+            return value instanceof string ? value as string : "";
+        } catch (errors.OAuthError e) {
+            return "";
+        }
     }
 
     func email(gebweb.Request request): string {
@@ -77,7 +87,7 @@ class Base extends gebweb.Controller {
     }
 
     func problemPage(gebweb.Request request, errors.OAuthError e): http.Response {
-        return e.redirect.isEmpty() ? this.message(request, "The app sent a request that cannot be used: ${e.message}.", e.status == 503 ? 503 : 400) : this.go(e.redirect);
+        return e.redirect.isEmpty() ? this.message(request, "The app sent a request that cannot be used: ${e.message}.", [413, 503].contains(e.status) ? e.status : 400) : this.go(e.redirect);
     }
 }
 
@@ -139,6 +149,7 @@ class TokenController extends Base {
         return response;
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/token")
     func token(gebweb.Request request): any {
         return this.answer(request, func(string authorization, dict<string, any> form): any {
@@ -146,6 +157,7 @@ class TokenController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/revoke")
     func revoke(gebweb.Request request): any {
         return this.answer(request, func(string authorization, dict<string, any> form): any {
@@ -153,6 +165,7 @@ class TokenController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/introspect")
     func introspect(gebweb.Request request): any {
         return this.answer(request, func(string authorization, dict<string, any> form): any {
@@ -160,6 +173,7 @@ class TokenController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/par")
     func push(gebweb.Request request): any {
         return this.answer(request, func(string authorization, dict<string, any> form): any {
@@ -167,6 +181,7 @@ class TokenController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/device_authorization")
     func device(gebweb.Request request): any {
         return this.answer(request, func(string authorization, dict<string, any> form): any {
@@ -181,6 +196,7 @@ class TokenController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/userinfo")
     func postedUserinfo(gebweb.Request request): any {
         return this.userinfo(request);
@@ -207,6 +223,7 @@ class SignInController extends Base {
     }
 
     /* Browsers leave out the session cookie when another site posts, so the request goes on as a GET. */
+    @MaxBody(65536)
     @Post("/oauth2/authorize")
     @CsrfExempt
     func posted(gebweb.Request request): any {
@@ -258,6 +275,7 @@ class SignInController extends Base {
         return this.page(request, "consent", {
             "clientName": asked.client.name,
             "clientHost": ours ? "" : clients.hostOf(asked.client.id),
+            "clientId": ours ? "" : asked.client.id,
             "unverified": !ours && asked.client.canBeCopied(asked.redirectUri),
             "permissions": this.plugin.permissions(asked.scopes),
             "scopes": asked.scopes,
@@ -268,6 +286,7 @@ class SignInController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/consent")
     func consent(gebweb.Request request): any {
         let saved = this.plugin.store.take("authorize", this.field(request, "request"));
@@ -304,17 +323,18 @@ class DeviceController extends Base {
     /* The code is not looked up here, so that guessing always counts against the rate limit. */
     @Get("/device")
     func form(gebweb.Request request): any {
-        string code = request.query("user_code") ?? "";
+        string code = shortened(request.query("user_code") ?? "");
         if (this.plugin.signIn(request) == null) {
             return this.signInFirst(request, "/device?user_code=" + url.encode(code));
         }
         return this.page(request, "device", {"code": code});
     }
 
+    @MaxBody(65536)
     @Post("/device")
     @AuthRateLimit
     func check(gebweb.Request request): any {
-        string code = this.field(request, "user_code");
+        string code = shortened(this.field(request, "user_code"));
         if (this.plugin.signIn(request) == null) {
             return this.signInFirst(request, "/device?user_code=" + url.encode(code));
         }
@@ -340,10 +360,11 @@ class DeviceController extends Base {
         });
     }
 
+    @MaxBody(65536)
     @Post("/device/answer")
     @AuthRateLimit
     func answer(gebweb.Request request): any {
-        string code = this.field(request, "user_code");
+        string code = shortened(this.field(request, "user_code"));
         let user = this.plugin.signIn(request) as ?requests.SignIn;
         if (user == null) {
             return this.signInFirst(request, "/device?user_code=" + url.encode(code));
@@ -382,6 +403,7 @@ class LogoutController extends Base {
     }
 
     /* As for sign-in, the session cookie is missing when another site posts. */
+    @MaxBody(65536)
     @Post("/oauth2/logout")
     @CsrfExempt
     func posted(gebweb.Request request): any {
@@ -405,7 +427,11 @@ class LogoutController extends Base {
     }
 
     func save(dict<string, any> params): string {
-        return this.plugin.store.put("logout", params, PENDING_SECONDS);
+        return this.plugin.store.put(
+            "logout",
+            {name: params[name] for name in LOGOUT_PARAMETERS if params.contains(name)},
+            PENDING_SECONDS
+        );
     }
 
     func proceed(gebweb.Request request, dict<string, any> params): any {
@@ -415,10 +441,12 @@ class LogoutController extends Base {
 
     func finish(gebweb.Request request, requests.LogoutRequest asked): any {
         let reply = asked.redirect.isEmpty() ? this.message(request, "You are signed out.", 200, "Signed out") : this.go(asked.redirect);
-        /* Emits auth.logout, which is where clients are told. */
+        /* Also when Gebweb's own session is over, for which there is no auth.logout. */
+        this.plugin.endSession(request);
         return this.plugin.flows().logout(request.toDict(), reply.toDict());
     }
 
+    @MaxBody(65536)
     @Post("/oauth2/logout/confirm")
     func confirm(gebweb.Request request): any {
         let params = this.plugin.store.take("logout", this.field(request, "request"));
@@ -456,6 +484,7 @@ class AppsController extends Base {
         return html ? this.page(request, "apps", {"apps": apps}) : http.jsonResponse({"apps": apps}).withHeader("Cache-Control", "no-store");
     }
 
+    @MaxBody(65536)
     @Post("/auth/apps/remove")
     func remove(gebweb.Request request): any {
         let user = this.plugin.currentUser(request);
@@ -468,7 +497,12 @@ class AppsController extends Base {
     }
 }
 
+/* A code as typed, with room for spaces, but not for anything that should not be stored. */
+func shortened(string code): string {
+    return code.length() > 40 ? code.substring(0, 40) : code;
+}
+
 /* What to show for the address a user returns to: the host, or an app's own scheme. */
 func hostOf(string address): string {
-    return address.matchesRegex("^https?://") ? address.split("/")[2] as string : address.split(":")[0] as string;
+    return address.matchesRegex("^https?://") ? clients.hostOf(address) : address.split(":")[0] as string;
 }

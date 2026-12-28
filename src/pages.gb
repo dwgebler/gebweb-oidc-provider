@@ -42,7 +42,7 @@ func stranger(dict<string, any> ctx): string {
     if ((ctx["clientHost"] ?? "") == "") {
         return "";
     }
-    string out = "<p>This app comes from <strong>${esc(ctx["clientHost"])}</strong>. It is not registered with this site, and it chose its own name.</p>";
+    string out = "<p>This app comes from <strong>${esc(ctx["clientHost"])}</strong>. It is not registered with this site, and it chose its own name. Its full address is ${esc(ctx["clientId"])}</p>";
     if (ctx["unverified"] == true) {
         out += "<p role=\"alert\">You will return to a program on this computer, and we cannot check which one. Continue only if you just started to sign in there.</p>";
     }

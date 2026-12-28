@@ -62,6 +62,7 @@ const string RETURN_COOKIE = "geb_oidc_return";
 const string HOST_PREFIX = "__Host-";
 /* Request key: the user who completed a sign-in during this request. */
 const string SIGNED_IN = "_gebwebOidcSignedIn";
+const string LOGOUT_PATH = "/auth/logout";
 const string LOGOUT_JOB = "gebweb_oidc_provider.logout";
 /* Without a job queue, seconds to wait before each try to reach a client. */
 const list<int> TRIES = [0, 5, 60];
@@ -209,7 +210,7 @@ export class ProviderPlugin extends gebweb.Plugin {
             );
         });
         gebweb.on(application, "auth.logout", func(gebweb.Event event): void {
-            self._signedOut(event.payload["request"] as gebweb.Request);
+            self.endSession(event.payload["request"] as gebweb.Request);
         });
         /* Someone else may know the old password, or hold a copied cookie. */
         for (name in ["auth.password_changed", "auth.remember_token_reused"]) {
@@ -220,6 +221,10 @@ export class ProviderPlugin extends gebweb.Plugin {
             });
         }
         gebweb.after(application, func(gebweb.Request request, http.Response response): any {
+            if (request.method() == "POST" && request.path() == LOGOUT_PATH && response.status() < 400) {
+                /* Gebweb reports no logout when its own session had already run out. */
+                self.endSession(request);
+            }
             return request.contains(SIGNED_IN) ? self._signedIn(request, response.toDict()) : response;
         });
         gebweb.addControllers(application, routes.controllers(this));
@@ -257,10 +262,16 @@ export class ProviderPlugin extends gebweb.Plugin {
         return saved == null || saved["userId"] != id ? null : requests.SignIn(id, saved["at"] as int, [], token as string);
     }
 
-    /** As `signIn`, but never null for a signed-in user. For signing out only. */
+    /** As `signIn`, but never null while there is anything to sign out of. For signing out only. */
     func anySignIn(gebweb.Request request): ?requests.SignIn {
         let user = this.currentUser(request);
-        return user == null ? null : this.signIn(request) ?? requests.SignIn(this.flows().users.idOf(user), 0);
+        if (user == null) {
+            /* Gebweb's session may be over while apps still have theirs. */
+            ?string token = this._cookie(request, SESSION_COOKIE);
+            let saved = this.store.get("session", token);
+            return saved == null ? null : requests.SignIn(saved["userId"] as string, saved["at"] as int, [], token as string);
+        }
+        return this.signIn(request) ?? requests.SignIn(this.flows().users.idOf(user), 0);
     }
 
     func _signedIn(gebweb.Request request, dict<string, any> response): dict<string, any> {
@@ -273,7 +284,7 @@ export class ProviderPlugin extends gebweb.Plugin {
             /* The same user again. Apps know this session by its name, so it keeps it. */
             this.store.renew(token as string, data, seconds);
         } else {
-            this._signedOut(request);
+            this.endSession(request);
             token = this.store.put("session", data, seconds);
         }
         let out = this._withCookie(request, response, SESSION_COOKIE, token as string, seconds);
@@ -281,7 +292,8 @@ export class ProviderPlugin extends gebweb.Plugin {
         return back == null ? out : this._withCookie(request, sendTo(out, back["path"] as string), RETURN_COOKIE, "", 0);
     }
 
-    func _signedOut(gebweb.Request request): void {
+    /** Ends what this browser's sign-in gave to apps, and tells them. Safe to call twice. */
+    func endSession(gebweb.Request request): void {
         ?string token = this._cookie(request, SESSION_COOKIE);
         let saved = this.store.take("session", token);
         if (saved != null) {

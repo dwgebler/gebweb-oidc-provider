@@ -168,6 +168,7 @@ export class SqlGrantStore extends Tables implements grants.GrantStore {
         return this.sql().queryOne("SELECT id FROM gebweb_oidc_grants WHERE id = ?", grantId) != null;
     }
 
+    /* MySQL ignores case when it compares, so each row is checked again. */
     func forUser(string subject): list<dict<string, any>> {
         return [{
             "id": row["id"],
@@ -176,7 +177,7 @@ export class SqlGrantStore extends Tables implements grants.GrantStore {
             "session": row["session_id"],
             "offline": row["is_offline"] != 0,
             "createdAt": row["created_at"],
-        } for row in this.sql().query("SELECT id, client_id, session_id, is_offline, created_at FROM gebweb_oidc_grants WHERE user_id = ?", subject).all()];
+        } for row in this.sql().query("SELECT id, client_id, user_id, session_id, is_offline, created_at FROM gebweb_oidc_grants WHERE user_id = ?", subject).all() if row["user_id"] == subject];
     }
 
     func purge(int time): void {
@@ -287,7 +288,7 @@ export class Store extends Tables {
             "resource": row["resource"],
             "scopes": json.parse(row["scopes"] as string),
             "since": row["created_at"],
-        } for row in this.sql().query("SELECT client_id, resource, scopes, created_at FROM gebweb_oidc_consents WHERE user_id = ? ORDER BY created_at, id", userId).all()];
+        } for row in this.sql().query("SELECT client_id, user_id, resource, scopes, created_at FROM gebweb_oidc_consents WHERE user_id = ? ORDER BY created_at, id", userId).all() if row["user_id"] == userId];
     }
 
     func forgetConsent(string userId, string clientId = ""): void {

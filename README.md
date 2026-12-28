@@ -97,8 +97,8 @@ MCP clients such as Claude Code and VS Code can sign in without being registered
 
 `scopes` and `resources` are what any such client may ask for. Anyone can be one, so users are asked every time, and see the website the
 client comes from. To accept only some websites, add `"allows": func(string host): bool { return host == "claude.ai"; }`. The README of
-`geblang-oidc-provider` has the details. The provider reads each client's website when someone opens `/oauth2/authorize`, so limit
-that route at your proxy.
+`geblang-oidc-provider` has the details. A request to any route under `/oauth2` can make the provider read a
+client's website, so limit them at your proxy.
 
 ## Pages
 
@@ -107,7 +107,7 @@ Forms must include the hidden `_csrf` field, and send `decision` as `allow` or `
 
 | View | Gets | Form |
 |---|---|---|
-| `consent` | `clientName`, `clientHost`, `unverified`, `permissions`, `scopes`, `resource`, `returnTo`, `email`, `request` | `POST /oauth2/consent` with `request`, `decision` |
+| `consent` | `clientName`, `clientHost`, `clientId`, `unverified`, `permissions`, `scopes`, `resource`, `returnTo`, `email`, `request` | `POST /oauth2/consent` with `request`, `decision` |
 | `device` | `code`, `error` | `POST /device` with `user_code` |
 | `deviceConfirm` | `code`, `clientName`, `permissions`, `scopes`, `resource`, `email` | `POST /device/answer` with `user_code`, `decision` |
 | `logout` | `request` | `POST /oauth2/logout/confirm` with `request`, `decision` |
@@ -115,15 +115,15 @@ Forms must include the hidden `_csrf` field, and send `decision` as `allow` or `
 | `message` | `message` | none |
 
 On your consent page, keep the client's name, `returnTo` and `email` visible. If `clientHost` is not empty, the client is not registered: show
-that host. If `unverified` is true, warn that a program on the user's computer will get the access. On `deviceConfirm`, keep the warning that a code someone
+that host and `clientId`. If `unverified` is true, warn that a program on the user's computer will get the access. On `deviceConfirm`, keep the warning that a code someone
 else sent must not be approved.
 
 ## Going live
 
 - Use `https`, and tell Gebweb which proxies to trust, or it will think requests are not secure.
 - Keep `KEY_ENCRYPTION_SECRET` out of the database and its backups.
-- The device page uses Gebweb's auth rate limit. The routes for clients have none, because one address can stand for many users, so
-  limit them at your proxy.
+- The device page uses Gebweb's auth rate limit. The routes under `/oauth2` have none, because one address can stand for many
+  users, so limit them at your proxy. `/oauth2/authorize` and `/oauth2/logout` store a small record for up to 30 minutes.
 
 ## Development
 

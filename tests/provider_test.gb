@@ -238,6 +238,55 @@ class ProviderTest extends test.Test {
         this.assertTrue(b.get("/oauth2/logout").text().contains("You are signed out"));
     }
 
+    /* Gebweb's session can run out long before the apps' do. */
+    @test
+    func signingOutWorksWhenGebwebsSessionIsOver(): void {
+        for (path in ["/oauth2/logout", "/auth/logout"]) {
+            let h = harness.Harness();
+            let shop = h.shop();
+            let b = h.browser();
+            let login = h.signIn(shop, b);
+            dict<string, string> kept = {"geb_oidc_session": b.cookies["geb_oidc_session"]};
+            b.cookies = kept;
+            if (path == "/auth/logout") {
+                b.get("/auth/login");
+                b.submit(path);
+            } else {
+                this.assertEquals(200, b.get(path).status);
+                this.assertTrue(b.html.contains("Do you want to sign out?"));
+                b.submit("/oauth2/logout/confirm", {"decision": "allow"});
+            }
+            this.assertThrowsOf(func(): void {
+                shop.oauth.refresh(login.tokens.refreshToken as string);
+            }, "ProviderError", "");
+            this.waitFor(func(): bool { return h.wire.seen.has("notice"); });
+        }
+    }
+
+    @test
+    func hugeRequestsAreRefusedAndJunkIsNotStored(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        dict<string, any> headers = {"Content-Type": "application/x-www-form-urlencoded"};
+        for (path in ["/oauth2/token", "/oauth2/revoke", "/oauth2/introspect", "/oauth2/par", "/oauth2/device_authorization", "/oauth2/userinfo", "/oauth2/authorize", "/oauth2/logout"]) {
+            this.assertEquals(413, b.send("POST", path, "a".repeat(70000), headers, true).status);
+            this.assertTrue(
+                [401, 413].contains(
+                    b.send("POST", path, "a=1" + "&".repeat(200), headers, true).status
+                )
+            );
+        }
+        string query = h.shop().begin().url.split("?")[1] as string;
+        b.send("POST", "/oauth2/authorize", query + "&junk=JUNK", headers, true);
+        b.send("POST", "/oauth2/logout", "junk=JUNK&state=1", headers, true);
+        b.get("/device?user_code=" + "J".repeat(5000));
+        let rows = h.conn.query("SELECT kind, data FROM gebweb_oidc_pending ORDER BY kind").all();
+        this.assertEquals(["authorize", "logout", "return"], [row["kind"] for row in rows]);
+        this.assertFalse(rows.any(func(any row): bool {
+            return (row["data"] as string).contains("JUNK") || (row["data"] as string).length() > 1500;
+        }));
+    }
+
     @test
     func aDeviceIsConnected(): void {
         let h = harness.Harness();
@@ -420,6 +469,7 @@ class ProviderTest extends test.Test {
         this.assertFalse(b.html.contains("a program on this computer"));
         b.get(h.shop({...agent, "redirectUri": "http://127.0.0.1:51000/callback"}).begin().url);
         this.assertTrue(b.html.contains("a program on this computer"));
+        this.assertTrue(b.html.contains(harness.AGENT));
         b.get(h.shop().begin().url);
         this.assertFalse(b.html.contains("not registered"));
         b.get("/auth/apps");
