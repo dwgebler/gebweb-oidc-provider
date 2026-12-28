@@ -2,8 +2,8 @@
 
 A site that other apps sign in with, and one such app. Accounts live in memory, and the secrets are for this demo only.
 
-1. Set `GEBLANG_PATH` to your checkouts of `gebweb`, `geblang-auth`, `geblang-oidc-provider` and this package, separated by `:`.
-2. In this folder, run `geblang src/demo.gb`.
+1. In this folder, run `geblang install`, which fetches the packages.
+2. Run `geblang src/demo.gb`.
 3. In a second terminal, run `geblang src/shop.gb`.
 4. Open <http://localhost:8081>, choose "Sign in with the demo", and sign in as `ada@example.test` with the password `correct horse`.
 

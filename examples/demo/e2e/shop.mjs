@@ -52,9 +52,14 @@ try {
   assert.ok(tokens.id_token);
   console.log("connected a device");
 
+  await page.goto(`${shop}/sign-in`);
+  await page.waitForSelector("#user");
   await page.goto(`${site}/auth/apps`);
   await page.click("text=Remove access");
   await page.waitForSelector("text=No apps have access");
+  await page.waitForTimeout(500);
+  await page.goto(shop);
+  assert.equal(await page.locator("#in").count(), 1);
   console.log("removed the shop's access");
 } finally {
   await browser.close();

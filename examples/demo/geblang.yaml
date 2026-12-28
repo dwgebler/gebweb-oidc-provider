@@ -9,6 +9,7 @@ dependencies:
     git: https://github.com/dwgebler/geblang-auth
     version: v1.0.0
   geblang-oidc-provider:
-    path: ../../../geblang-oidc-provider
+    git: https://github.com/dwgebler/geblang-oidc-provider
+    version: v1.0.0
   gebweb_oidc_provider:
     path: ../..

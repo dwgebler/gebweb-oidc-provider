@@ -43,6 +43,7 @@ let server = http.listen("127.0.0.1:8081", func(dict<string, any> request): any 
             state.set("user", login.verifiedEmail());
             state.set("idToken", login.tokens.idToken);
             state.set("session", login.claims["sid"]);
+            state.set("subject", login.subject);
         } catch (errors.AuthError e) {
             return page(
                 "<p>Sign-in failed: ${encoding.htmlEscape(e.code)}</p><a href=\"/\">Back</a>"
@@ -65,7 +66,9 @@ let server = http.listen("127.0.0.1:8081", func(dict<string, any> request): any 
         let notice = client.verifyLogoutToken(
             provider.parseForm(request["body"] as string)["logout_token"] as string
         );
-        if (notice.sessionId == state.get("session")) {
+        /* Without a session, it is about every session of that user. */
+        bool ours = notice.sessionId == null ? notice.subject == state.get("subject") : notice.sessionId == state.get("session");
+        if (ours) {
             state.set("user", null);
         }
         return http.response("");
