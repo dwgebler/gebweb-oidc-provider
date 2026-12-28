@@ -1,0 +1,5 @@
+name: gebweb_oidc_provider
+version: 0.0.0
+source: src
+# Apps supply gebweb, geblang-auth and geblang-oidc-provider themselves: see "Install" in README.md.
+dependencies: {}

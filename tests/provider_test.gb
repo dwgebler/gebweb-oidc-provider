@@ -1,0 +1,439 @@
+import crypt;
+import datetime;
+import gebauth.errors as authErrors;
+import gebauth.oauth2 as oauth2;
+import gebweb;
+import gebweb_oidc_provider.tests.harness as harness;
+import test;
+
+class ProviderTest extends test.Test {
+    func waitFor(callable ready): void {
+        for (i in 1..100) {
+            if (ready() as bool) {
+                return;
+            }
+            datetime.sleep(20);
+        }
+        this.assertEquals("happened", "timed out");
+    }
+
+    @test
+    func anAppSignsAUserIn(): void {
+        for (transactions in [false, true]) {
+            let h = harness.Harness({}, {}, transactions);
+            let shop = h.shop();
+            let b = h.browser();
+            let start = shop.begin();
+            let reply = b.get(start.url);
+            this.assertEquals("/auth/login", harness.location(reply));
+            reply = b.login();
+            this.assertTrue(harness.location(reply).startsWith("/oauth2/continue?request="));
+            reply = b.get(harness.location(reply));
+            this.assertEquals(200, reply.status);
+            this.assertTrue(b.html.contains("The &lt;Shop&gt;"));
+            this.assertTrue(b.html.contains("See your email address"));
+            this.assertTrue(b.html.contains("app.example"));
+            this.assertEquals("DENY", reply.headers["X-Frame-Options"]);
+            reply = b.submit("/oauth2/consent", {"decision": "allow"});
+            this.assertEquals(303, reply.status);
+            let login = shop.finish(start.flow, harness.queryOf(harness.location(reply)));
+            this.assertEquals("1 ada@example.test", "${login.subject} ${login.verifiedEmail()}");
+            this.assertEquals(
+                "ada@example.test",
+                shop.userinfo(login.tokens.accessToken, "1")["email"]
+            );
+            string first = login.tokens.refreshToken as string;
+            let next = shop.oauth.refresh(first);
+            this.assertThrowsOf(func(): void {
+                shop.oauth.refresh(first);
+            }, "ProviderError", "");
+            this.assertThrowsOf(func(): void {
+                shop.oauth.refresh(next.refreshToken as string);
+            }, "ProviderError", "");
+            h.clock["now"] += 1;
+            /* Agreed before and still signed in, so nothing to ask. */
+            this.assertTrue(harness.location(b.get(shop.begin().url)).startsWith(harness.CALLBACK));
+            this.assertEquals(
+                200,
+                b.get(shop.begin({"scopes": ["openid", "offline_access"]}).url).status
+            );
+            this.assertEquals(
+                "/auth/login",
+                harness.location(b.get(shop.begin({"params": {"prompt": "login"}}).url))
+            );
+        }
+    }
+
+    @test
+    func aSignInWithoutARequestGoesHome(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        this.assertEquals("/", harness.location(b.login()));
+        h.clock["now"] += 1;
+        b.get(h.shop().begin({"params": {"prompt": "login"}}).url);
+        this.assertTrue(harness.location(b.login()).startsWith("/oauth2/continue"));
+        this.assertEquals("/", harness.location(b.login()));
+    }
+
+    @test
+    func usersCanRefuse(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        b.login();
+        b.get(h.shop().begin().url);
+        string page = b.html;
+        this.assertEquals(
+            "access_denied",
+            harness.queryOf(harness.location(b.submit("/oauth2/consent", {"decision": "deny"})))["error"]
+        );
+        b.html = page;
+        this.assertEquals(400, b.submit("/oauth2/consent", {"decision": "allow"}).status);
+        b.get(h.shop().begin().url);
+        this.assertEquals(
+            "access_denied",
+            harness.queryOf(harness.location(b.submit("/oauth2/consent")))["error"]
+        );
+    }
+
+    @test
+    func onlyTheUserWhoWasAskedMayAnswer(): void {
+        let h = harness.Harness();
+        h.addAccount("eve@example.test");
+        let b = h.browser();
+        b.login();
+        b.get(h.shop().begin().url);
+        string page = b.html;
+        b.login("eve@example.test");
+        string token = page.split("name=\"request\" value=\"")[1].split("\"")[0] as string;
+        b.get("/device");
+        let reply = b.submit("/oauth2/consent", {"request": token, "decision": "allow"});
+        this.assertEquals(200, reply.status);
+        this.assertTrue(b.html.contains("eve@example.test"));
+        b.html = "";
+        b.get(h.shop().begin().url);
+        this.assertEquals(
+            403,
+            b.submit("/oauth2/consent", {"_csrf": "x", "decision": "allow"}).status
+        );
+    }
+
+    @test
+    func badRequestsGetAPageAndPostedOnesWork(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        let reply = b.get("/oauth2/authorize?client_id=nobody&redirect_uri=https://evil.example");
+        this.assertEquals("400 ", "${reply.status} ${harness.location(reply)}");
+        this.assertEquals(400, b.get("/oauth2/continue?request=x").status);
+        this.assertEquals(400, b.get("/oauth2/authorize?a=%zz").status);
+        b.login();
+        string query = h.shop().begin().url.split("?")[1] as string;
+        reply = b.send(
+            "POST",
+            "/oauth2/authorize",
+            query,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            true
+        );
+        this.assertEquals(303, reply.status);
+        this.assertEquals(200, b.get(harness.location(reply)).status);
+        this.assertTrue(b.html.contains("The &lt;Shop&gt;"));
+    }
+
+    @test
+    func clientsFindTheirWayFromAnyWebsite(): void {
+        let h = harness.Harness();
+        for (path in ["/.well-known/openid-configuration", "/.well-known/oauth-authorization-server", "/oauth2/jwks"]) {
+            let reply = h.client.request("GET", path, null, {"Origin": "https://spa.example"});
+            this.assertEquals(
+                "200 *",
+                "${reply.status} ${reply.headers["Access-Control-Allow-Origin"]}"
+            );
+        }
+        let reply = h.client.request("POST", "/oauth2/token", "grant_type=x&a=%zz", {
+            "Origin": "https://spa.example",
+        });
+        this.assertEquals(
+            "400 invalid_request *",
+            "${reply.status} ${reply.json()["error"]} ${reply.headers["Access-Control-Allow-Origin"]}"
+        );
+        reply = h.client.request("OPTIONS", "/oauth2/userinfo", null, {
+            "Origin": "https://spa.example",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        });
+        this.assertEquals(204, reply.status);
+        this.assertEquals(401, h.client.request("POST", "/oauth2/userinfo", "", {}).status);
+    }
+
+    @test
+    func signingOutTellsTheApp(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        let b = h.browser();
+        let login = h.signIn(shop, b);
+        /* Signing in again neither ends nor forgets the earlier approval. */
+        b.login();
+        login.tokens = shop.oauth.refresh(login.tokens.refreshToken as string);
+        b.get("/device");
+        b.submit("/auth/logout");
+        this.waitFor(func(): bool { return h.wire.seen.has("notice"); });
+        let notice = shop.verifyLogoutToken(h.wire.seen.get("notice") as string);
+        this.assertEquals(login.claims["sid"], notice.sessionId);
+        this.assertThrowsOf(func(): void {
+            shop.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+        this.assertEquals("/auth/login", harness.location(b.get(shop.begin().url)));
+    }
+
+    @test
+    func anotherUserOnTheSameBrowserEndsTheFirstSession(): void {
+        let h = harness.Harness();
+        h.addAccount("eve@example.test");
+        let shop = h.shop();
+        let b = h.browser();
+        let login = h.signIn(shop, b);
+        b.login("eve@example.test");
+        this.assertThrowsOf(func(): void {
+            shop.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+    }
+
+    @test
+    func anAppSendsTheUserToSignOut(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        let b = h.browser();
+        let login = h.signIn(shop, b);
+        string away = shop.logoutUrl({"returnTo": "https://app.example/bye"});
+        this.assertEquals(200, b.get(away).status);
+        this.assertEquals(
+            "/",
+            harness.location(b.submit("/oauth2/logout/confirm", {"decision": "deny"}))
+        );
+        this.assertTrue(harness.location(b.get(shop.begin().url)).startsWith(harness.CALLBACK));
+        b.get(away);
+        this.assertEquals(
+            "https://app.example/bye",
+            harness.location(b.submit("/oauth2/logout/confirm", {"decision": "allow"}))
+        );
+        this.assertEquals("/auth/login", harness.location(b.get(shop.begin().url)));
+        login = h.signIn(shop, b);
+        string sure = shop.logoutUrl({
+            "idToken": login.tokens.idToken,
+            "returnTo": "https://app.example/bye",
+        });
+        let posted = b.send(
+            "POST",
+            "/oauth2/logout",
+            sure.split("?")[1],
+            {"Content-Type": "application/x-www-form-urlencoded"},
+            true
+        );
+        this.assertEquals(
+            "https://app.example/bye",
+            harness.location(b.get(harness.location(posted)))
+        );
+        this.assertEquals("/auth/login", harness.location(b.get(shop.begin().url)));
+        this.assertEquals(400, b.get(shop.logoutUrl({"returnTo": "https://evil.example"})).status);
+        this.assertTrue(b.get("/oauth2/logout").text().contains("You are signed out"));
+    }
+
+    @test
+    func aDeviceIsConnected(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        let b = h.browser();
+        let device = shop.oauth.beginDevice(["openid", "email"]);
+        this.assertEquals(
+            "/auth/login",
+            harness.location(b.get(device.verificationUriComplete as string))
+        );
+        b.get(harness.location(b.login()));
+        this.assertTrue(b.html.contains(device.userCode));
+        this.assertEquals(400, b.submit("/device", {"user_code": "BCDF-GHJK"}).status);
+        this.assertEquals(200, b.submit("/device", {"user_code": device.userCode}).status);
+        this.assertTrue(b.html.contains("The &lt;Shop&gt;"));
+        string page = b.html;
+        this.assertEquals(200, b.submit("/device/answer", {"decision": "allow"}).status);
+        b.html = page;
+        this.assertEquals(400, b.submit("/device/answer", {"decision": "allow"}).status);
+        let tokens = shop.oauth.pollDevice(device) as oauth2.TokenSet;
+        this.assertEquals("1", shop.verifyIdToken(tokens.idToken as string)["sub"]);
+        let refused = shop.oauth.beginDevice(["openid"]);
+        b.get("/device");
+        b.submit("/device", {"user_code": refused.userCode});
+        b.submit("/device/answer", {"decision": "deny"});
+        string reason = "";
+        try {
+            shop.oauth.pollDevice(refused);
+        } catch (authErrors.ProviderError e) {
+            reason = e.providerCode;
+        }
+        this.assertEquals("access_denied", reason);
+    }
+
+    @test
+    func aSessionCookieCountsForItsUserOnly(): void {
+        let h = harness.Harness();
+        h.addAccount("eve@example.test");
+        let ada = h.browser();
+        ada.login();
+        let eve = h.browser();
+        eve.login("eve@example.test");
+        eve.cookies["geb_oidc_session"] = ada.cookies["geb_oidc_session"];
+        this.assertEquals("/auth/login", harness.location(eve.get(h.shop().begin().url)));
+    }
+
+    @test
+    func aCopiedRememberCookieEndsAccess(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        let login = h.signIn(shop, h.browser());
+        gebweb.authFlows(h.app).emit("auth.remember_token_reused", {
+            "request": null,
+            "user": h.accounts.find(1),
+        });
+        this.assertThrowsOf(func(): void {
+            shop.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+    }
+
+    /* The refusal rolls a request-wide transaction back, but the assertion stays used. */
+    @test
+    func refusalsDoNotUndoWhatTheyRecord(): void {
+        string key = crypt.generateEcKey();
+        let h = harness.Harness(
+            {},
+            {
+                "authMethod": "private_key_jwt",
+                "secret": null,
+                "jwks": crypt.jwks([crypt.publicKey(key)]),
+            },
+            true
+        );
+        string assertion = crypt.jwtSign(
+            {
+                "iss": "shop",
+                "sub": "shop",
+                "aud": harness.ISSUER,
+                "jti": "1",
+                "exp": h.clock["now"] + 60,
+            },
+            key,
+            {"alg": "ES256"}
+        );
+        string body = "grant_type=refresh_token&refresh_token=x&client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer&client_assertion=" + assertion;
+        for (want in ["invalid_grant", "invalid_client"]) {
+            let reply = h.client.request("POST", "/oauth2/token", body, {
+                "Content-Type": "application/x-www-form-urlencoded",
+            });
+            this.assertEquals(want, reply.json()["error"]);
+        }
+    }
+
+    @test
+    func usersSeeAndRemoveApps(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        let b = h.browser();
+        this.assertEquals("/auth/login", harness.location(b.get("/auth/apps")));
+        let login = h.signIn(shop, b);
+        this.assertEquals(200, b.get("/auth/apps").status);
+        this.assertTrue(b.html.contains("The &lt;Shop&gt;"));
+        this.assertEquals(303, b.submit("/auth/apps/remove").status);
+        b.get("/auth/apps");
+        this.assertTrue(b.html.contains("No apps"));
+        this.assertThrowsOf(func(): void {
+            shop.oauth.refresh(login.tokens.refreshToken as string);
+        }, "ProviderError", "");
+        this.assertEquals(200, b.get(shop.begin().url).status);
+        this.assertEquals(
+            401,
+            h.client.request("GET", "/auth/apps", null, {"Accept": "application/json"}).status
+        );
+    }
+
+    @test
+    func anAccountInTroubleLosesItsApps(): void {
+        let h = harness.Harness();
+        let shop = h.shop();
+        for (trouble in [
+            func(any user): void {
+                gebweb.authFlows(h.app).changePassword(
+                    user,
+                    "correct horse",
+                    "a new and longer password"
+                );
+            },
+            func(any user): void {
+                h.plugin.disconnect("1");
+            },
+            func(any user): void {
+                user.disabled = true;
+                h.accounts.save(user);
+            },
+        ]) {
+            let user = h.accounts.find(1) as harness.Account;
+            user.passwordHash = h.addAccount("x@example.test").passwordHash;
+            h.accounts.save(user);
+            let login = h.signIn(shop, h.browser());
+            trouble(h.accounts.find(1));
+            this.assertThrowsOf(func(): void {
+                shop.oauth.refresh(login.tokens.refreshToken as string);
+            }, "ProviderError", "");
+        }
+    }
+
+    @test
+    func noticesGoThroughTheJobQueue(): void {
+        let h = harness.Harness({}, {}, false, true, func(any h): void {
+            gebweb.useJobs(h.app, h.conn, {"backoffMs": [1]});
+        });
+        let shop = h.shop();
+        let b = h.browser();
+        h.signIn(shop, b);
+        b.get("/device");
+        b.submit("/auth/logout");
+        this.assertFalse(h.wire.seen.has("notice"));
+        h.wire.seen.set("status", 500);
+        gebweb.runWorker(h.app, {"drainOnce": true});
+        this.assertTrue((h.wire.seen.get("notices") as int) >= 1);
+    }
+
+    @test
+    func mistakesInTheSetupAreReported(): void {
+        for (message, opts in {
+            "unknown option": {"issuerr": "x"},
+            "must not have a path": {"issuer": "https://id.example/a"},
+            "clients must be": {"clients": null},
+            "views may name": {"views": {"consents": "x"}},
+            "loginPath": {"loginPath": "//evil.example"},
+            "encryptionSecrets": {"keys": {}},
+            "claims must be": {"claims": "x"},
+        }) {
+            this.assertThrowsOf(func(): void {
+                harness.Harness(opts);
+            }, "ValueError", message);
+        }
+        this.assertThrowsOf(func(): void {
+            let h = harness.Harness({}, {}, false, false);
+            h.client.request("GET", "/oauth2/jwks", null, {});
+        }, "RuntimeError", "CSRF");
+    }
+
+    @test
+    func claimsAndPagesCanBeChanged(): void {
+        let h = harness.Harness({
+            "claims": func(any user, list<string> scopes): any {
+                return {"nickname": user.email.split("@")[0], "scopes": scopes};
+            },
+            "permissions": {"email": "Read your address"},
+        });
+        let shop = h.shop();
+        let b = h.browser();
+        b.login();
+        b.get(shop.begin().url);
+        this.assertTrue(b.html.contains("Read your address"));
+        this.assertEquals("ada", h.signIn(shop, b).claims["nickname"]);
+    }
+}

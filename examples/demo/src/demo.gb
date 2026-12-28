@@ -1,0 +1,161 @@
+import crypt;
+import db;
+import geboidc.clients as clients;
+import gebweb;
+import gebweb_oidc_provider;
+import sys;
+import web.session as session;
+
+/*
+ * A site that other apps sign in with. Accounts live in memory, and every
+ * secret here is for this demo only. See examples/demo/README.md.
+ */
+
+@Entity("users")
+class User {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+}
+
+class UserRepository extends gebweb.SqlRepository<User> {
+    func UserRepository(db.Connection conn) {
+        parent(conn, User);
+    }
+}
+
+class Users implements gebweb.UserProvider {
+    UserRepository users;
+
+    func Users(UserRepository users) {
+        this.users = users;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.users.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        try {
+            return this.users.find(id.toInt());
+        } catch (ValueError e) {
+            return null;
+        }
+    }
+
+    func idOf(any user): string {
+        return (user as User).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as User).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as User).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        (user as User).passwordHash = hash;
+        this.users.save(user as User);
+    }
+
+    func isVerified(any user): bool {
+        return (user as User).verified;
+    }
+
+    func markVerified(any user): void {
+        (user as User).verified = true;
+        this.users.save(user as User);
+    }
+}
+
+class Pages extends gebweb.Controller {
+    func Pages() {
+        parent();
+    }
+
+    @Get("/")
+    func home(gebweb.Request request): any {
+        let found = gebweb.authenticate(app, request);
+        return this.view(request, "home.html", {
+            "email": found.user == null ? "" : (found.user as User).email,
+        });
+    }
+}
+
+string port = sys.getenv("PORT") ?? "8080";
+string site = "http://localhost:${port}";
+string secret = "demo-only-secret-0123456789abcdef0123456789";
+
+let conn = db.connect("sqlite", ":memory:");
+conn.exec(
+    "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)"
+);
+let users = UserRepository(conn);
+let ada = User();
+ada.email = "ada@example.test";
+ada.passwordHash = crypt.passwordHash("correct horse");
+ada.verified = true;
+users.save(ada);
+
+let app = gebweb.app([Pages()]);
+gebweb.useViews(app, "templates");
+gebweb.useSession(app, session.memorySessionStore(3600));
+gebweb.useCsrf(app, {"secret": secret});
+gebweb.useSignedUrls(app, {"keys": [secret]});
+gebweb.useMailer(app, gebweb.memoryMailer());
+let flows = gebweb.authFlows(app, Users(users), {
+    "connection": conn,
+    "secret": secret,
+    "issuer": "Demo",
+});
+gebweb.useAuth(app, User, [flows.authenticator()]);
+gebweb.useAuthFlows(app);
+
+list<string> grants = ["authorization_code", "refresh_token", clients.DEVICE_GRANT];
+list<any> apps = [
+    clients.Client({
+        "id": "shop",
+        "name": "Example Shop",
+        "authMethod": "client_secret_basic",
+        "secret": "demo-only-client-secret-0123456789abcdef",
+        "redirectUris": ["http://localhost:8081/callback"],
+        "postLogoutRedirectUris": ["http://localhost:8081/"],
+        "backchannelLogoutUri": "http://localhost:8081/signed-out",
+        "grants": grants,
+        "scopes": ["openid", "email"],
+    }),
+];
+/* Another client, for the tests with Keycloak. */
+?string keycloak = sys.getenv("KEYCLOAK_BROKER");
+if (keycloak != null) {
+    apps.push(
+        clients.Client({
+            "id": "keycloak",
+            "name": "Keycloak",
+            "authMethod": "client_secret_post",
+            "secret": "demo-only-client-secret-0123456789abcdef",
+            "redirectUris": [keycloak + "/endpoint"],
+            "postLogoutRedirectUris": [keycloak + "/endpoint/logout_response"],
+            "backchannelLogoutUri": sys.getenv("KEYCLOAK_LOGOUT") ?? "",
+            "grants": grants,
+            "scopes": ["openid", "email"],
+        })
+    );
+}
+gebweb.plugin(
+    app,
+    gebweb_oidc_provider.ProviderPlugin({
+        "issuer": site,
+        "clients": apps,
+        "keys": {"encryptionSecrets": [secret]},
+        "scopes": ["email"],
+    })
+);
+gebweb.serve(app, "${sys.getenv("LISTEN") ?? "127.0.0.1"}:${port}");

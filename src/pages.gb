@@ -1,0 +1,75 @@
+module gebweb_oidc_provider.pages;
+import encoding;
+
+export const dict<string, string> TITLES = {
+    "consent": "Allow access",
+    "device": "Connect a device",
+    "deviceConfirm": "Connect a device",
+    "logout": "Sign out",
+    "apps": "Apps with access",
+    "message": "Account",
+};
+
+func esc(any value): string {
+    return encoding.htmlEscape("${value}");
+}
+
+func hidden(string name, any value): string {
+    return "<input type=\"hidden\" name=\"${name}\" value=\"${esc(value)}\">";
+}
+
+func form(string action, dict<string, any> ctx, string fields, string yes, string no): string {
+    string refuse = no.isEmpty() ? "" : " <button name=\"decision\" value=\"deny\">${no}</button>";
+    return "<form method=\"post\" action=\"${action}\">${hidden("_csrf", ctx["csrf"])}${fields}<p><button name=\"decision\" value=\"allow\">${yes}</button>${refuse}</p></form>";
+}
+
+func bullets(any items): string {
+    string out = "";
+    for (item in items as list<any>) {
+        out += "<li>${esc(item)}</li>";
+    }
+    return "<ul>${out}</ul>";
+}
+
+/* What an app asks for: the same on the consent and device pages. */
+func request(dict<string, any> ctx): string {
+    string api = (ctx["resource"] ?? "") == "" ? "" : "<p>To use on your behalf: <strong>${esc(ctx["resource"])}</strong></p>";
+    return "<p><strong>${esc(ctx["clientName"])}</strong> would like to:</p>${bullets(ctx["permissions"])}${api}<p>You are signed in as ${esc(ctx["email"])}.</p>";
+}
+
+/** The built-in version of a page. */
+export func render(string page, dict<string, any> ctx): string {
+    string error = (ctx["error"] ?? "") as string;
+    string body = error.isEmpty() ? "" : "<p role=\"alert\">${esc(error)}</p>";
+    if (page == "consent") {
+        body += request(ctx)
+            + "<p>You will return to <strong>${esc(ctx["returnTo"])}</strong>.</p>"
+            + form("/oauth2/consent", ctx, hidden("request", ctx["request"]), "Allow", "Cancel");
+    } else if (page == "device") {
+        body += form(
+            "/device",
+            ctx,
+            "<p><label>Code shown on your device<br><input name=\"user_code\" value=\"${esc(ctx["code"])}\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\"></label></p>",
+            "Continue",
+            ""
+        );
+    } else if (page == "deviceConfirm") {
+        body += "<p>Is this code on a device in front of you? <strong>${esc(ctx["code"])}</strong></p>"
+            + "<p>If someone sent it to you, choose Cancel: they would get access to your account.</p>"
+            + request(ctx)
+            + form("/device/answer", ctx, hidden("user_code", ctx["code"]), "Allow", "Cancel");
+    } else if (page == "logout") {
+        body += "<p>Do you want to sign out?</p>" + form("/oauth2/logout/confirm", ctx, hidden("request", ctx["request"]), "Sign out", "Stay signed in");
+    } else if (page == "apps") {
+        let apps = ctx["apps"] as list<any>;
+        body += apps.isEmpty() ? "<p>No apps have access to your account.</p>" : "";
+        for (app in apps) {
+            body += "<section><h2>${esc(app["name"])}</h2>${bullets(app["permissions"])}"
+                + form("/auth/apps/remove", ctx, hidden("client_id", app["clientId"]), "Remove access", "")
+                + "</section>";
+        }
+    } else {
+        body += "<p>${esc(ctx["message"])}</p>";
+    }
+    return "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${esc(ctx["title"])}</title></head><body><main><h1>${esc(ctx["title"])}</h1>${body}</main></body></html>\n";
+}

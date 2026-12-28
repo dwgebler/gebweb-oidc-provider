@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Demo</title>
+</head>
+<body>
+<h1>Demo</h1>
+{% if email %}
+<p>Signed in as <span id="email">{{ email }}</span></p>
+<p><a href="/auth/apps">Apps with access</a> · <a href="/device">Connect a device</a></p>
+<form method="post" action="/auth/logout"><input type="hidden" name="_csrf" value="{{ csrf }}"><button id="out">Sign out</button></form>
+{% else %}
+<p><a href="/auth/login">Sign in</a></p>
+{% endif %}
+</body>
+</html>

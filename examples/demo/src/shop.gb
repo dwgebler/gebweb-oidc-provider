@@ -1,0 +1,87 @@
+import encoding;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import geboidc.provider as provider;
+import http;
+import io;
+import store;
+import time;
+
+/* The other app: it signs users in with the demo. Start the demo first. */
+
+let client = oidc.discover("http://localhost:8080", {
+    "clientId": "shop",
+    "clientSecret": "demo-only-client-secret-0123456789abcdef",
+    "redirectUri": "http://localhost:8081/callback",
+    "scopes": ["openid", "email"],
+});
+
+/* One visitor only, to keep this short. A real app keeps these in each visitor's session. */
+let state = store.Store();
+
+func page(string body): any {
+    return http.response("<!DOCTYPE html><title>Example Shop</title><h1>Example Shop</h1>" + body).withHeader(
+        "Content-Type",
+        "text/html; charset=utf-8"
+    );
+}
+
+let server = http.listen("127.0.0.1:8081", func(dict<string, any> request): any {
+    string path = request["path"] as string;
+    if (path == "/sign-in") {
+        let start = client.begin();
+        state.set("flow", start.flow.toDict());
+        return http.redirect(start.url, 303);
+    }
+    if (path == "/callback") {
+        try {
+            let login = client.finish(
+                oauth2.Flow(state.get("flow") as dict<string, any>),
+                provider.parseForm(request["query"] as string)
+            );
+            state.set("user", login.verifiedEmail());
+            state.set("idToken", login.tokens.idToken);
+            state.set("session", login.claims["sid"]);
+        } catch (errors.AuthError e) {
+            return page(
+                "<p>Sign-in failed: ${encoding.htmlEscape(e.code)}</p><a href=\"/\">Back</a>"
+            );
+        }
+        return http.redirect("/", 303);
+    }
+    if (path == "/sign-out" && request["method"] == "POST") {
+        /* End our own session first, then the one at the demo. */
+        state.set("user", null);
+        return http.redirect(
+            client.logoutUrl({
+                "idToken": state.get("idToken"),
+                "returnTo": "http://localhost:8081/",
+            }),
+            303
+        );
+    }
+    if (path == "/signed-out") {
+        let notice = client.verifyLogoutToken(
+            provider.parseForm(request["body"] as string)["logout_token"] as string
+        );
+        if (notice.sessionId == state.get("session")) {
+            state.set("user", null);
+        }
+        return http.response("");
+    }
+    if (path != "/") {
+        return http.response("", 404);
+    }
+    let user = state.get("user");
+    if (user == null) {
+        return page("<a id=\"in\" href=\"/sign-in\">Sign in with the demo</a>");
+    }
+    return page(
+        "<p>Hello <span id=\"user\">${encoding.htmlEscape(user as string)}</span></p><form method=\"post\" action=\"/sign-out\"><button id=\"out\">Sign out everywhere</button></form>"
+    );
+});
+io.println("Example Shop is on http://localhost:8081");
+while (true) {
+    time.sleep(1000);
+}

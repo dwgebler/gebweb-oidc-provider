@@ -1,0 +1,470 @@
+module gebweb_oidc_provider.routes;
+import geboidc.errors as errors;
+import geboidc.provider as provider;
+import geboidc.requests as requests;
+import gebweb;
+import gebweb.forms as forms;
+import gebweb_oidc_provider.pages as pages;
+import http;
+import url;
+
+/* How long a user has to sign in or decide. */
+const int PENDING_SECONDS = 1800;
+const string EXPIRED = "This request has expired. Go back to the app and try again.";
+
+export func controllers(any plugin): list<any> {
+    return [
+        DiscoveryController(plugin),
+        TokenController(plugin),
+        SignInController(plugin),
+        DeviceController(plugin),
+        LogoutController(plugin),
+        AppsController(plugin),
+    ];
+}
+
+class Base extends gebweb.Controller {
+    any plugin;
+
+    func Base(any plugin) {
+        parent();
+        this.plugin = plugin;
+    }
+
+    func page(gebweb.Request request, string name, dict<string, any> context, int status = 200): http.Response {
+        dict<string, any> ctx = context.copy();
+        ctx["title"] = ctx["title"] ?? pages.TITLES[name];
+        ctx["csrf"] = request.csrfToken() ?? "";
+        let views = this.plugin.views as dict<string, any>;
+        let response = views.contains(name) ? this.view(request, views[name] as string, ctx, status) : this.html(pages.render(name, ctx), status);
+        return response.withHeader("Cache-Control", "no-store").withHeader("Referrer-Policy", "no-referrer").withHeader(
+            "X-Frame-Options",
+            "DENY"
+        );
+    }
+
+    func message(gebweb.Request request, string text, int status = 200, string title = "Something went wrong"): http.Response {
+        return this.page(request, "message", {"message": text, "title": title}, status);
+    }
+
+    /* Also to an app's own address scheme, so not checked here: every address comes from the provider. */
+    func go(string address): http.Response {
+        return http.response("", 303).withHeader("Location", address).withHeader("Cache-Control", "no-store").withHeader(
+            "Referrer-Policy",
+            "no-referrer"
+        );
+    }
+
+    /* Sends the user to sign in, and back to `path` afterwards. */
+    func signInFirst(gebweb.Request request, string path): any {
+        return this.plugin.sendToLogin(
+            request,
+            this.go(this.plugin.loginPath).toDict(),
+            path,
+            PENDING_SECONDS
+        );
+    }
+
+    func field(gebweb.Request request, string name): string {
+        let value = provider.parseForm(request.text())[name] ?? null;
+        return value instanceof string ? value as string : "";
+    }
+
+    func email(gebweb.Request request): string {
+        let users = this.plugin.flows().users;
+        return users.emailOf(this.plugin.currentUser(request));
+    }
+
+    func problemPage(gebweb.Request request, errors.OAuthError e): http.Response {
+        return e.redirect.isEmpty() ? this.message(request, "The app sent a request that cannot be used: ${e.message}.", 400) : this.go(e.redirect);
+    }
+}
+
+/** What clients read to find their way. Any website may. */
+@NoTransaction
+@Cors({"origin": "*", "methods": "GET"})
+class DiscoveryController extends Base {
+    func DiscoveryController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/.well-known/openid-configuration")
+    func openid(): any {
+        return http.jsonResponse(this.plugin.site.metadata()).withHeader(
+            "Cache-Control",
+            "public, max-age=3600"
+        );
+    }
+
+    @Get("/.well-known/oauth-authorization-server")
+    func oauth(): any {
+        return this.openid();
+    }
+
+    @Get("/oauth2/jwks")
+    func keys(): any {
+        let ring = this.plugin.site.keys;
+        return http.jsonResponse(ring.jwks()).withHeader(
+            "Cache-Control",
+            "public, max-age=${ring.cacheSeconds()}"
+        );
+    }
+}
+
+/**
+ * Requests from clients rather than browsers. They carry no cookie that
+ * counts, so other websites may send them and need no CSRF token. Outside
+ * request-wide transactions, because a refusal must not undo what it recorded.
+ */
+@NoTransaction
+@CsrfExempt
+@Cors({"origin": "*", "methods": "GET,POST"})
+class TokenController extends Base {
+    func TokenController(any plugin) {
+        parent(plugin);
+    }
+
+    func answer(gebweb.Request request, callable work): any {
+        ?provider.Reply reply = null;
+        try {
+            reply = work(request.header("Authorization") ?? "", provider.parseForm(request.text())) as provider.Reply;
+        } catch (errors.OAuthError e) {
+            reply = provider.Reply(e.status, {"error": e.code, "error_description": e.message});
+        }
+        let response = http.jsonResponse(reply.body, reply.status);
+        for (name, value in reply.headers) {
+            response = response.withHeader(name, value);
+        }
+        return response;
+    }
+
+    @Post("/oauth2/token")
+    func token(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.token(authorization, form);
+        });
+    }
+
+    @Post("/oauth2/revoke")
+    func revoke(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.revoke(authorization, form);
+        });
+    }
+
+    @Post("/oauth2/introspect")
+    func introspect(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.introspect(authorization, form);
+        });
+    }
+
+    @Post("/oauth2/par")
+    func push(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.push(authorization, form);
+        });
+    }
+
+    @Post("/oauth2/device_authorization")
+    func device(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.startDevice(authorization, form);
+        });
+    }
+
+    @Get("/oauth2/userinfo")
+    func userinfo(gebweb.Request request): any {
+        return this.answer(request, func(string authorization, dict<string, any> form): any {
+            return this.plugin.site.userinfo(authorization);
+        });
+    }
+
+    @Post("/oauth2/userinfo")
+    func postedUserinfo(gebweb.Request request): any {
+        return this.userinfo(request);
+    }
+}
+
+/** Where clients send users to sign in. */
+@NoTransaction
+class SignInController extends Base {
+    func SignInController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/oauth2/authorize")
+    func authorize(gebweb.Request request): any {
+        try {
+            return this.proceed(
+                request,
+                this.plugin.site.authorize(provider.parseForm(request.rawQuery()))
+            );
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    /* Browsers leave out the session cookie when another site posts, so the request goes on as a GET. */
+    @Post("/oauth2/authorize")
+    @CsrfExempt
+    func posted(gebweb.Request request): any {
+        try {
+            return this.go(
+                this.later(this.plugin.site.authorize(provider.parseForm(request.text())))
+            );
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    @Get("/oauth2/continue")
+    func resume(gebweb.Request request): any {
+        let saved = this.plugin.store.take("authorize", request.query("request"));
+        if (saved == null) {
+            return this.message(request, EXPIRED, 400);
+        }
+        try {
+            return this.proceed(request, this.plugin.site.restore(saved["request"]));
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    func save(requests.AuthorizationRequest asked, string userId = ""): string {
+        return this.plugin.store.put(
+            "authorize",
+            {"request": asked.toDict(), "userId": userId},
+            PENDING_SECONDS
+        );
+    }
+
+    func later(requests.AuthorizationRequest asked): string {
+        return "/oauth2/continue?request=" + this.save(asked);
+    }
+
+    func proceed(gebweb.Request request, requests.AuthorizationRequest asked): any {
+        let user = this.plugin.signIn(request) as ?requests.SignIn;
+        bool known = user != null && this.plugin.store.consented(user.subject, asked.client.id, asked.resource, asked.scopes);
+        let step = this.plugin.site.next(asked, user, known) as requests.Step;
+        if (step.kind == "login") {
+            return this.signInFirst(request, this.later(asked));
+        }
+        if (step.kind == "redirect") {
+            return this.go(step.address);
+        }
+        return this.page(request, "consent", {
+            "clientName": asked.client.name,
+            "permissions": this.plugin.permissions(asked.scopes),
+            "scopes": asked.scopes,
+            "resource": asked.resource,
+            "returnTo": hostOf(asked.redirectUri),
+            "email": this.email(request),
+            "request": this.save(asked, user.subject),
+        });
+    }
+
+    @Post("/oauth2/consent")
+    func consent(gebweb.Request request): any {
+        let saved = this.plugin.store.take("authorize", this.field(request, "request"));
+        if (saved == null) {
+            return this.message(request, EXPIRED, 400);
+        }
+        try {
+            let site = this.plugin.site as provider.Provider;
+            let asked = site.restore(saved["request"] as dict<string, any>);
+            let user = this.plugin.signIn(request) as ?requests.SignIn;
+            /* Whoever saw the page must be the one who answers it. */
+            if (user == null || user.subject != saved["userId"] || asked.needsLogin(user, site.now())) {
+                return this.proceed(request, asked);
+            }
+            if (this.field(request, "decision") != "allow") {
+                return this.go(site.deny(asked));
+            }
+            string address = site.approve(asked, user);
+            this.plugin.store.consent(user.subject, asked.client.id, asked.resource, asked.scopes);
+            return this.go(address);
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+}
+
+/** Where users type the code that a device shows them. */
+@NoTransaction
+class DeviceController extends Base {
+    func DeviceController(any plugin) {
+        parent(plugin);
+    }
+
+    /* The code is not looked up here, so that guessing always counts against the rate limit. */
+    @Get("/device")
+    func form(gebweb.Request request): any {
+        string code = request.query("user_code") ?? "";
+        if (this.plugin.signIn(request) == null) {
+            return this.signInFirst(request, "/device?user_code=" + url.encode(code));
+        }
+        return this.page(request, "device", {"code": code});
+    }
+
+    @Post("/device")
+    @AuthRateLimit
+    func check(gebweb.Request request): any {
+        string code = this.field(request, "user_code");
+        if (this.plugin.signIn(request) == null) {
+            return this.signInFirst(request, "/device?user_code=" + url.encode(code));
+        }
+        let asked = this.plugin.site.device(code) as ?requests.DeviceRequest;
+        if (asked == null) {
+            return this.page(
+                request,
+                "device",
+                {
+                    "code": "",
+                    "error": "That code is wrong or has expired. Check the device and try again.",
+                },
+                400
+            );
+        }
+        return this.page(request, "deviceConfirm", {
+            "code": code,
+            "clientName": asked.client.name,
+            "permissions": this.plugin.permissions(asked.scopes),
+            "scopes": asked.scopes,
+            "resource": asked.resource,
+            "email": this.email(request),
+        });
+    }
+
+    @Post("/device/answer")
+    @AuthRateLimit
+    func answer(gebweb.Request request): any {
+        string code = this.field(request, "user_code");
+        let user = this.plugin.signIn(request) as ?requests.SignIn;
+        if (user == null) {
+            return this.signInFirst(request, "/device?user_code=" + url.encode(code));
+        }
+        let site = this.plugin.site as provider.Provider;
+        let asked = site.device(code);
+        bool allow = this.field(request, "decision") == "allow";
+        if (asked == null || !(allow ? site.approveDevice(code, user) : site.denyDevice(code))) {
+            return this.message(request, "That code has expired. Start again on the device.", 400);
+        }
+        if (allow) {
+            this.plugin.store.consent(user.subject, asked.client.id, asked.resource, asked.scopes);
+        }
+        return this.message(
+            request,
+            allow ? "You can go back to your device now." : "The device was not given access.",
+            200,
+            allow ? "Device connected" : "Cancelled"
+        );
+    }
+}
+
+/** Where clients send users to sign out. */
+class LogoutController extends Base {
+    func LogoutController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/oauth2/logout")
+    func logout(gebweb.Request request): any {
+        try {
+            return this.proceed(request, provider.parseForm(request.rawQuery()));
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    /* As for sign-in, the session cookie is missing when another site posts. */
+    @Post("/oauth2/logout")
+    @CsrfExempt
+    func posted(gebweb.Request request): any {
+        try {
+            return this.go(
+                "/oauth2/logout/continue?request=" + this.save(provider.parseForm(request.text()))
+            );
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    @Get("/oauth2/logout/continue")
+    func resume(gebweb.Request request): any {
+        let params = this.plugin.store.take("logout", request.query("request"));
+        try {
+            return params == null ? this.message(request, EXPIRED, 400) : this.proceed(request, params);
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+
+    func save(dict<string, any> params): string {
+        return this.plugin.store.put("logout", params, PENDING_SECONDS);
+    }
+
+    func proceed(gebweb.Request request, dict<string, any> params): any {
+        let asked = this.plugin.site.logout(params, this.plugin.anySignIn(request)) as requests.LogoutRequest;
+        return asked.confirm ? this.page(request, "logout", {"request": this.save(params)}) : this.finish(request, asked);
+    }
+
+    func finish(gebweb.Request request, requests.LogoutRequest asked): any {
+        let reply = asked.redirect.isEmpty() ? this.message(request, "You are signed out.", 200, "Signed out") : this.go(asked.redirect);
+        /* Emits auth.logout, which is where clients are told. */
+        return this.plugin.flows().logout(request.toDict(), reply.toDict());
+    }
+
+    @Post("/oauth2/logout/confirm")
+    func confirm(gebweb.Request request): any {
+        let params = this.plugin.store.take("logout", this.field(request, "request"));
+        if (params == null) {
+            return this.message(request, EXPIRED, 400);
+        }
+        if (this.field(request, "decision") != "allow") {
+            return this.go(this.plugin.homePath);
+        }
+        try {
+            return this.finish(
+                request,
+                this.plugin.site.logout(params, this.plugin.anySignIn(request))
+            );
+        } catch (errors.OAuthError e) {
+            return this.problemPage(request, e);
+        }
+    }
+}
+
+/** The apps a user has let in. */
+class AppsController extends Base {
+    func AppsController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/auth/apps")
+    func show(gebweb.Request request): any {
+        let user = this.plugin.currentUser(request);
+        bool html = forms.prefersHtml(request.toDict());
+        if (user == null) {
+            return html ? this.signInFirst(request, "/auth/apps") : this.problem(401, "Unauthorized", "Sign in to continue.");
+        }
+        let apps = this.plugin.apps(this.plugin.flows().users.idOf(user));
+        return html ? this.page(request, "apps", {"apps": apps}) : http.jsonResponse({"apps": apps}).withHeader("Cache-Control", "no-store");
+    }
+
+    @Post("/auth/apps/remove")
+    func remove(gebweb.Request request): any {
+        let user = this.plugin.currentUser(request);
+        string clientId = this.field(request, "client_id");
+        if (user == null || clientId.isEmpty()) {
+            return this.go("/auth/apps");
+        }
+        this.plugin.removeApp(this.plugin.flows().users.idOf(user), clientId);
+        return this.go("/auth/apps");
+    }
+}
+
+/* What to show for the address a user returns to: the host, or an app's own scheme. */
+func hostOf(string address): string {
+    return address.matchesRegex("^https?://") ? address.split("/")[2] as string : address.split(":")[0] as string;
+}

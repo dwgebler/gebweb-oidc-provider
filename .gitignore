@@ -1,0 +1,6 @@
+.geblang-cache/
+vendor/
+geblang.lock
+node_modules/
+*.db
+.env

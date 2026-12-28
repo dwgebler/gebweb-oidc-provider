@@ -1,0 +1,14 @@
+name: oidc_provider_demo
+version: 0.0.0
+source: src
+dependencies:
+  gebweb:
+    git: https://github.com/dwgebler/gebweb
+    version: v1.19.3
+  geblang-auth:
+    git: https://github.com/dwgebler/geblang-auth
+    version: v1.0.0
+  geblang-oidc-provider:
+    path: ../../../geblang-oidc-provider
+  gebweb_oidc_provider:
+    path: ../..

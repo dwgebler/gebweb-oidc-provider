@@ -1,0 +1,281 @@
+module gebweb_oidc_provider.tests.harness;
+import crypt;
+import db;
+import gebauth.oidc as oidc;
+import gebauth.support as support;
+import gebauth.transport as transport;
+import geboidc.clients as clients;
+import geboidc.provider as provider;
+import gebweb;
+import gebweb_oidc_provider;
+import store;
+import web.session as session;
+
+export const string ISSUER = "https://id.example";
+export const string CALLBACK = "https://app.example/cb";
+export const string SECRET = "a-client-secret-that-is-long-enough-0123456789";
+
+@Entity("accounts")
+export class Account {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+
+    bool disabled = false;
+}
+
+export class Accounts extends gebweb.SqlRepository<Account> {
+    func Accounts(any database) {
+        parent(database, Account);
+    }
+}
+
+export class Users implements gebweb.UserProvider {
+    Accounts accounts;
+
+    func Users(Accounts accounts) {
+        this.accounts = accounts;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.accounts.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        let found = this.accounts.find(id.toInt());
+        return found == null || (found as Account).disabled ? null : found;
+    }
+
+    func idOf(any user): string {
+        return (user as Account).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as Account).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as Account).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        (user as Account).passwordHash = hash;
+        this.accounts.save(user as Account);
+    }
+
+    func isVerified(any user): bool {
+        return (user as Account).verified;
+    }
+
+    func markVerified(any user): void {
+        (user as Account).verified = true;
+        this.accounts.save(user as Account);
+    }
+}
+
+/* A browser: keeps cookies, follows what the test tells it to, and can look cross-site. */
+export class Browser {
+    any client;
+    dict<string, string> cookies = {};
+    string html = "";
+
+    func Browser(any client) {
+        this.client = client;
+    }
+
+    func send(string method, string path, any body = null, dict<string, any> headers = {}, bool crossSite = false): any {
+        dict<string, any> all = {"Accept": "text/html"};
+        for (name, value in headers) {
+            all[name] = value;
+        }
+        if (!crossSite) {
+            all["Cookie"] = ["${name}=${value}" for name, value in this.cookies].join("; ");
+        }
+        let reply = this.client.request(method, path.replace(ISSUER, ""), body, all);
+        this.html = reply.text();
+        for (name, value in reply.headers as dict<string, any>) {
+            if (name.lower() != "set-cookie") {
+                continue;
+            }
+            for (raw in value instanceof list ? value as list<any> : [value]) {
+                string line = raw as string;
+                string pair = line.split(";")[0] as string;
+                int eq = pair.indexOf("=");
+                if (line.contains("Max-Age=0")) {
+                    this.cookies.remove(pair.substring(0, eq));
+                } else {
+                    this.cookies[pair.substring(0, eq)] = pair.substring(eq + 1);
+                }
+            }
+        }
+        return reply;
+    }
+
+    func get(string path): any {
+        return this.send("GET", path);
+    }
+
+    /* Fills in the form on the current page and sends it. */
+    func submit(string path, dict<string, any> fields = {}): any {
+        dict<string, any> form = {};
+        for (part in this.html.split("<input type=\"hidden\" name=\"")) {
+            list<string> found = part.split("\" value=\"");
+            if (found.length() > 1 && !found[0].contains("<")) {
+                form[found[0]] = (found[1].split("\"")[0] as string);
+            }
+        }
+        for (name, value in fields) {
+            form[name] = value;
+        }
+        return this.send("POST", path, support.formEncode(form), {
+            "Content-Type": "application/x-www-form-urlencoded",
+        });
+    }
+
+    func login(string email = "ada@example.test", string password = "correct horse"): any {
+        this.get("/auth/login");
+        return this.submit("/auth/login", {"email": email, "password": password});
+    }
+}
+
+/* Carries geblang-auth's requests to the app under test, and catches logout notices. */
+export class Wire implements transport.Transport {
+    any client = null;
+    store.Store seen = store.Store();
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        if (!address.startsWith(ISSUER)) {
+            this.seen.incr("notices");
+            this.seen.set("notice", provider.parseForm(body)["logout_token"]);
+            return transport.HttpReply((this.seen.get("status") ?? 200) as int, "");
+        }
+        let reply = this.client.request(method, address.replace(ISSUER, ""), body, headers);
+        return transport.HttpReply(reply.status, reply.text());
+    }
+}
+
+export class Harness {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb_oidc_provider.ProviderPlugin plugin;
+    Accounts accounts;
+    Wire wire = Wire();
+    dict<string, int> clock = {"now": 1800000000};
+    any client;
+
+    func Harness(dict<string, any> opts = {}, dict<string, any> app = {}, bool transactions = false, bool csrf = true, any setup = null) {
+        this.conn = db.connect("sqlite", ":memory:");
+        this.conn.exec(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL, disabled BOOLEAN NOT NULL)"
+        );
+        this.app = gebweb.app();
+        if (transactions) {
+            gebweb.useTransactions(this.app, this.conn, {"all": true});
+        }
+        this.accounts = Accounts(transactions ? gebweb.database(this.app) : this.conn);
+        if (csrf) {
+            gebweb.useCsrf(this.app, {"secret": "csrf-secret-for-adapter-tests-0123456789"});
+        }
+        gebweb.useSession(this.app, session.memorySessionStore(3600));
+        gebweb.useSignedUrls(this.app, {"keys": ["signed-url-key-for-adapter-tests-0123456789"]});
+        gebweb.useMailer(this.app, gebweb.memoryMailer());
+        let clock = this.clock;
+        let flows = gebweb.authFlows(this.app, Users(this.accounts), {
+            "connection": this.conn,
+            "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+            "clock": func(): int { return clock["now"]; },
+        });
+        gebweb.useAuth(this.app, Account, [flows.authenticator()]);
+        gebweb.useAuthFlows(this.app);
+        if (setup != null) {
+            (setup as callable)(this);
+        }
+        dict<string, any> shop = {
+            "id": "shop",
+            "name": "The <Shop>",
+            "authMethod": "client_secret_basic",
+            "secret": SECRET,
+            "redirectUris": [CALLBACK],
+            "postLogoutRedirectUris": ["https://app.example/bye"],
+            "backchannelLogoutUri": "https://app.example/logout",
+            "grants": ["authorization_code", "refresh_token", clients.DEVICE_GRANT],
+            "scopes": ["openid", "email", "offline_access"],
+        };
+        for (name, value in app) {
+            shop[name] = value;
+        }
+        dict<string, any> settings = {
+            "issuer": ISSUER,
+            "clients": [clients.Client(shop)],
+            "keys": {"encryptionSecrets": [SECRET], "algorithms": ["ES256"]},
+            "scopes": ["email", "offline_access"],
+            "transport": this.wire,
+        };
+        for (name, value in opts) {
+            settings[name] = value;
+        }
+        this.plugin = gebweb_oidc_provider.ProviderPlugin(settings);
+        gebweb.plugin(this.app, this.plugin);
+        this.client = gebweb.TestClient(this.app);
+        this.wire.client = this.client;
+        this.addAccount("ada@example.test");
+    }
+
+    func addAccount(string email): Account {
+        let account = Account();
+        account.email = email;
+        account.verified = true;
+        account.passwordHash = crypt.passwordHash("correct horse", {
+            "algorithm": "bcrypt",
+            "cost": 4,
+        });
+        return this.accounts.save(account);
+    }
+
+    func browser(): Browser {
+        return Browser(this.client);
+    }
+
+    /* The shop, as an app using geblang-auth. */
+    func shop(dict<string, any> opts = {}): oidc.Client {
+        let clock = this.clock;
+        dict<string, any> all = {
+            "clientId": "shop",
+            "clientSecret": SECRET,
+            "redirectUri": CALLBACK,
+            "scopes": ["openid", "email"],
+            "transport": this.wire,
+            "clock": func(): int { return clock["now"]; },
+        };
+        for (name, value in opts) {
+            all[name] = value;
+        }
+        return oidc.discover(ISSUER, all);
+    }
+
+    /* Signs a new browser in to the shop, agreeing on the way. */
+    func signIn(oidc.Client shop, Browser browser, dict<string, any> opts = {}): oidc.Login {
+        let start = shop.begin(opts);
+        let reply = browser.get(start.url);
+        if (reply.status == 303 && location(reply) == "/auth/login") {
+            reply = browser.get(location(browser.login()));
+        }
+        if (reply.status == 200) {
+            reply = browser.submit("/oauth2/consent", {"decision": "allow"});
+        }
+        return shop.finish(start.flow, queryOf(location(reply)));
+    }
+}
+
+export func location(any reply): string {
+    return (reply.headers["Location"] ?? "") as string;
+}
+
+export func queryOf(string address): dict<string, any> {
+    return provider.parseForm(address.split("?")[1] as string);
+}

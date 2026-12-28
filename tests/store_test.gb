@@ -1,0 +1,138 @@
+import async;
+import db;
+import gebweb.transactions as transactions;
+import gebweb_oidc_provider.store as storage;
+import sys;
+import test;
+
+/* Uses SQLite, or the database named by TEST_DB_DRIVER and TEST_DB_URL. */
+class StoreTest extends test.Test {
+    db.Connection conn = db.connect(
+        sys.getenv("TEST_DB_DRIVER") ?? "sqlite",
+        sys.getenv("TEST_DB_URL") ?? ":memory:"
+    );
+
+    func setUp(): void {
+        storage.install(this.conn);
+        storage.install(this.conn);
+        for (table in ["keys", "grants", "tokens", "consents", "pending"]) {
+            this.conn.exec("DELETE FROM gebweb_oidc_" + table);
+        }
+    }
+
+    func link(): callable {
+        return func(): any { return transactions.StoreConnection(this.conn); };
+    }
+
+    func wins(callable work): int {
+        list<any> waiting = [];
+        for (i in 1..8) {
+            waiting.push(async.run(work));
+        }
+        int won = 0;
+        for (task in waiting) {
+            won += async.await(task) == true ? 1 : 0;
+        }
+        return won;
+    }
+
+    func token(string key, string grantId, int expiresAt): dict<string, any> {
+        return {
+            "key": key,
+            "kind": "code",
+            "grantId": grantId,
+            "data": "{\"a\":\"Zoë 🔑\"}",
+            "expiresAt": expiresAt,
+        };
+    }
+
+    @test
+    func tokensWorkOnceAndEndWithTheirGrant(): void {
+        let s = storage.SqlGrantStore(this.link());
+        for (id in ["g1", "g2"]) {
+            s.start({
+                "id": id,
+                "clientId": "app",
+                "subject": "1",
+                "session": "s",
+                "offline": id == "g2",
+                "createdAt": 100,
+            });
+        }
+        this.assertEquals(1, this.wins(func(): any { return s.save(this.token("k1", "g1", 200)); }));
+        this.assertEquals({...this.token("k1", "g1", 200), "used": false}, s.find("code", "k1"));
+        this.assertEquals(null, s.find("access", "k1"));
+        this.assertEquals(1, this.wins(func(): any { return s.use("k1"); }));
+        this.assertEquals(true, s.find("code", "k1")["used"]);
+        this.assertFalse(s.use("unknown"));
+        this.assertEquals(
+            [true],
+            [grant["offline"] for grant in s.forUser("1") if grant["id"] == "g2"]
+        );
+        s.end("g2");
+        this.assertEquals(
+            [
+                {
+                    "id": "g1",
+                    "clientId": "app",
+                    "subject": "1",
+                    "session": "s",
+                    "offline": false,
+                    "createdAt": 100,
+                },
+            ],
+            s.forUser("1")
+        );
+        this.assertTrue(s.isLive("g1"));
+        s.purge(200);
+        this.assertTrue(s.isLive("g1"));
+        s.purge(201);
+        this.assertFalse(s.isLive("g1"));
+        this.assertEquals(null, s.find("code", "k1"));
+    }
+
+    @test
+    func serversAgreeOnOneKey(): void {
+        let s = storage.SqlKeyStore(this.link());
+        let record = {
+            "slot": "ES256:1",
+            "kid": "k",
+            "alg": "ES256",
+            "activeAt": 5,
+            "privateKey": "x.y",
+        };
+        this.assertEquals(1, this.wins(func(): any { return s.add(record); }));
+        this.assertEquals([record], s.keys());
+        s.remove("k");
+        this.assertEquals([], s.keys());
+    }
+
+    @test
+    func consentAndPendingRequests(): void {
+        let clock = {"now": 1000};
+        let s = storage.Store(this.link(), func(): int { return clock["now"]; });
+        this.assertFalse(s.consented("1", "app", null, ["a"]));
+        s.consent("1", "app", null, ["a"]);
+        s.consent("1", "app", null, ["b", "a"]);
+        s.consent("1", "app", "https://api.example", ["c"]);
+        this.assertTrue(s.consented("1", "app", null, ["a", "b"]));
+        this.assertFalse(s.consented("1", "app", null, ["a", "c"]));
+        this.assertFalse(s.consented("2", "app", null, ["a"]));
+        this.assertFalse(s.consented("1", "app2", null, ["a"]));
+        this.assertFalse(s.consented("1", "app", "https://api.example", ["a"]));
+        this.assertEquals(2, s.consents("1").length());
+        s.forgetConsent("1", "other");
+        this.assertEquals(2, s.consents("1").length());
+        s.forgetConsent("1");
+        this.assertEquals([], s.consents("1"));
+        string one = s.put("x", {"n": 1}, 60);
+        this.assertEquals(null, s.get("y", one));
+        this.assertEquals({"n": 1}, s.get("x", one));
+        s.renew(one, {"n": 2}, 120);
+        clock["now"] += 119;
+        this.assertEquals(1, this.wins(func(): any { return s.take("x", one) != null; }));
+        string two = s.put("x", {}, 60);
+        clock["now"] += 60;
+        this.assertEquals(null, s.take("x", two));
+    }
+}

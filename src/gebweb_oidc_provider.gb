@@ -1,0 +1,409 @@
+module gebweb_oidc_provider;
+import async;
+import datetime;
+import db;
+import geboidc.clients as clients;
+import geboidc.keys as keys;
+import geboidc.provider as provider;
+import geboidc.requests as requests;
+import gebweb;
+import gebweb.app as appmod;
+import gebweb.authflows as authflows;
+import gebweb_oidc_provider.pages as pages;
+import gebweb_oidc_provider.routes as routes;
+import gebweb_oidc_provider.store as storage;
+import http;
+import json;
+import log;
+
+const list<string> OPTIONS = [
+    "issuer",
+    "clients",
+    "keys",
+    "scopes",
+    "claims",
+    "permissions",
+    "views",
+    "loginPath",
+    "homePath",
+    "accessTokenSeconds",
+    "idTokenSeconds",
+    "refreshTokenSeconds",
+    "sessionSeconds",
+    "transport",
+];
+/* Handed to geboidc's Provider as they are. */
+const list<string> PASSED = [
+    "issuer",
+    "scopes",
+    "accessTokenSeconds",
+    "idTokenSeconds",
+    "refreshTokenSeconds",
+    "sessionSeconds",
+    "transport",
+];
+const dict<string, string> PERMISSIONS = {
+    "openid": "Know who you are",
+    "profile": "See your profile",
+    "email": "See your email address",
+    "offline_access": "Keep access when you are signed out",
+};
+
+/* Names the sign-in on this browser. */
+const string SESSION_COOKIE = "geb_oidc_session";
+/* Where to go after signing in. */
+const string RETURN_COOKIE = "geb_oidc_return";
+/* Tells browsers to accept the cookie only from this exact host, over HTTPS. */
+const string HOST_PREFIX = "__Host-";
+/* Request key: the user who completed a sign-in during this request. */
+const string SIGNED_IN = "_gebwebOidcSignedIn";
+const string LOGOUT_JOB = "gebweb_oidc_provider.logout";
+/* Without a job queue, seconds to wait before each try to reach a client. */
+const list<int> TRIES = [0, 5, 60];
+
+/** Creates this package's tables when they are missing. Safe to call at every start. */
+export func migrate(db.Connection conn): void {
+    storage.install(conn);
+}
+
+/* Sends logout notices from the app's job queue, which retries when it throws. */
+class LogoutJob {
+    any plugin;
+
+    func LogoutJob(any plugin) {
+        this.plugin = plugin;
+    }
+
+    @Job("gebweb_oidc_provider.logout")
+    func send(gebweb.Job job): void {
+        if (!this.plugin.site.deliver(job.payload)) {
+            throw RuntimeError("the client did not confirm the logout");
+        }
+    }
+}
+
+/**
+ * Lets other apps sign in with this one. Needs `gebweb.authFlows`,
+ * `gebweb.useAuthFlows` or your own login page, sessions and CSRF
+ * protection. Options:
+ *
+ * - `issuer`: this site's address, such as "https://id.example.com".
+ * - `clients`: a list of `geboidc.clients.Client`, or a `ClientStore`.
+ * - `keys`: options for `geboidc.keys.KeyRing`. `encryptionSecrets` is required.
+ * - `scopes`: what clients may be allowed to ask for.
+ * - `claims`: `func(any user, list<string> scopes): dict<string, any>`, what
+ *   clients learn about a user. By default the address, for "email".
+ * - `permissions`: scopes to the words that users see when they are asked.
+ * - `views`: templates to use instead of the built-in pages.
+ * - `loginPath`, `homePath`: default "/auth/login" and "/".
+ * - `accessTokenSeconds`, `idTokenSeconds`, `refreshTokenSeconds`,
+ *   `sessionSeconds`, `transport`: as for `geboidc.provider.Provider`.
+ *
+ * Call `gebweb.useJobs` first, if you use it, so that it delivers logout notices.
+ */
+export class ProviderPlugin extends gebweb.Plugin {
+    provider.Provider site;
+    storage.Store store;
+    dict<string, any> views;
+    string loginPath;
+    string homePath;
+    dict<string, any> _permissions;
+    ?callable _claims;
+    any _app;
+    bool _queued;
+
+    func ProviderPlugin(dict<string, any> opts) {
+        parent("gebweb-oidc-provider");
+        for (name in opts.keys()) {
+            if (!OPTIONS.contains(name)) {
+                throw ValueError("ProviderPlugin: unknown option '${name}' (allowed: ${OPTIONS.join(", ")})");
+            }
+        }
+        this.views = (opts["views"] ?? {}) as dict<string, any>;
+        for (name in this.views.keys()) {
+            if (!pages.TITLES.contains(name)) {
+                throw ValueError("ProviderPlugin: views may name ${pages.TITLES.keys().join(", ")}");
+            }
+        }
+        this.loginPath = pathOption(opts, "loginPath", "/auth/login");
+        this.homePath = pathOption(opts, "homePath", "/");
+        this._permissions = PERMISSIONS.copy();
+        for (scope, text in (opts["permissions"] ?? {}) as dict<string, any>) {
+            this._permissions[scope] = text;
+        }
+        let claims = opts["claims"] ?? null;
+        if (claims != null && !(claims instanceof callable)) {
+            throw ValueError("ProviderPlugin: claims must be a function");
+        }
+        this._claims = claims as ?callable;
+        this._app = null;
+        this._queued = false;
+        let self = this;
+        let connection = func(): any { return self.flows().sql(); };
+        let clock = func(): int { return self.flows().now(); };
+        this.store = storage.Store(connection, clock);
+        dict<string, any> ring = ((opts["keys"] ?? {}) as dict<string, any>).copy();
+        ring["store"] = storage.SqlKeyStore(connection);
+        ring["clock"] = clock;
+        let known = opts["clients"] ?? null;
+        dict<string, any> settings = {
+            "clients": known instanceof list ? clients.ClientList([client as clients.Client for client in known as list<any>]) : known,
+            "keys": keys.KeyRing(ring),
+            "grants": storage.SqlGrantStore(connection),
+            "claims": func(string subject, list<string> scopes): any {
+                return self._describe(subject, scopes);
+            },
+        };
+        for (name in PASSED) {
+            if (opts.contains(name)) {
+                settings[name] = opts[name];
+            }
+        }
+        this.site = provider.Provider(settings);
+        if (!this.site.issuer.matchesRegex("^https?://[^/]+$")) {
+            throw ValueError("ProviderPlugin: issuer must not have a path");
+        }
+    }
+
+    func install(any app): void {
+        if (this._app != null) {
+            throw RuntimeError("ProviderPlugin: already installed");
+        }
+        this._app = app;
+        let application = app as gebweb.GebwebApp;
+        let self = this;
+        if (appmod.jobs(application) != null) {
+            gebweb.registerJobHandlers(application, [LogoutJob(this)]);
+            this._queued = true;
+        }
+        gebweb.on(application, "app.start", func(gebweb.Event event): void {
+            self._start();
+        });
+        gebweb.on(application, "auth.login", func(gebweb.Event event): void {
+            (event.payload["request"] as gebweb.Request)[SIGNED_IN] = self.flows().users.idOf(
+                event.payload["user"]
+            );
+        });
+        gebweb.on(application, "auth.logout", func(gebweb.Event event): void {
+            self._signedOut(event.payload["request"] as gebweb.Request);
+        });
+        /* Someone else may know the old password, or hold a copied cookie. */
+        for (name in ["auth.password_changed", "auth.remember_token_reused"]) {
+            gebweb.on(application, name, func(gebweb.Event event): void {
+                if (event.payload["user"] != null) {
+                    self.disconnect(self.flows().users.idOf(event.payload["user"]));
+                }
+            });
+        }
+        gebweb.after(application, func(gebweb.Request request, http.Response response): any {
+            return request.contains(SIGNED_IN) ? self._signedIn(request, response.toDict()) : response;
+        });
+        gebweb.addControllers(application, routes.controllers(this));
+    }
+
+    func _start(): void {
+        if (this.app().csrfConfig == null) {
+            throw RuntimeError("ProviderPlugin: turn on CSRF protection with gebweb.useCsrf; without it, other sites could approve access");
+        }
+        this.flows().requireSessionStore();
+        storage.install(this.flows().connection());
+    }
+
+    func app(): gebweb.GebwebApp {
+        return this._app as gebweb.GebwebApp;
+    }
+
+    func flows(): gebweb.AuthFlows {
+        return gebweb.authFlows(this.app());
+    }
+
+    /* ----- who is signed in ----- */
+
+    /** The user signed in on this browser, or null. Access tokens and API keys do not count. */
+    func currentUser(gebweb.Request request): ?any {
+        return this.flows().authenticate(request).user;
+    }
+
+    /** The user and when they signed in; or null, also when that is not known, so that they sign in again. */
+    func signIn(gebweb.Request request): ?requests.SignIn {
+        let user = this.currentUser(request);
+        ?string token = this._cookie(request, SESSION_COOKIE);
+        let saved = user == null ? null : this.store.get("session", token);
+        string id = user == null ? "" : this.flows().users.idOf(user);
+        return saved == null || saved["userId"] != id ? null : requests.SignIn(id, saved["at"] as int, [], token as string);
+    }
+
+    /** As `signIn`, but never null for a signed-in user. For signing out only. */
+    func anySignIn(gebweb.Request request): ?requests.SignIn {
+        let user = this.currentUser(request);
+        return user == null ? null : this.signIn(request) ?? requests.SignIn(this.flows().users.idOf(user), 0);
+    }
+
+    func _signedIn(gebweb.Request request, dict<string, any> response): dict<string, any> {
+        string id = request[SIGNED_IN] as string;
+        int seconds = this.site.sessionSeconds;
+        dict<string, any> data = {"userId": id, "at": this.store.now()};
+        ?string token = this._cookie(request, SESSION_COOKIE);
+        let before = this.store.get("session", token);
+        if (before != null && before["userId"] == id) {
+            /* The same user again. Apps know this session by its name, so it keeps it. */
+            this.store.renew(token as string, data, seconds);
+        } else {
+            this._signedOut(request);
+            token = this.store.put("session", data, seconds);
+        }
+        let out = this._withCookie(request, response, SESSION_COOKIE, token as string, seconds);
+        let back = this.store.take("return", this._cookie(request, RETURN_COOKIE));
+        return back == null ? out : this._withCookie(request, sendTo(out, back["path"] as string), RETURN_COOKIE, "", 0);
+    }
+
+    func _signedOut(gebweb.Request request): void {
+        ?string token = this._cookie(request, SESSION_COOKIE);
+        let saved = this.store.take("session", token);
+        if (saved != null) {
+            this.tell(
+                this.site.signOut(
+                    requests.SignIn(
+                        saved["userId"] as string,
+                        saved["at"] as int,
+                        [],
+                        token as string
+                    )
+                )
+            );
+        }
+    }
+
+    /** Adds to `response`, a redirect to the login page, what brings the user back to `path` once signed in. */
+    func sendToLogin(gebweb.Request request, dict<string, any> response, string path, int seconds): dict<string, any> {
+        return this._withCookie(
+            request,
+            response,
+            RETURN_COOKIE,
+            this.store.put("return", {"path": path}, seconds),
+            seconds
+        );
+    }
+
+    /* Over HTTPS only the prefixed cookie counts, since a subdomain or an unencrypted page can plant one without it. */
+    func _cookie(gebweb.Request request, string name): ?string {
+        return request.cookie(request.isSecure() ? HOST_PREFIX + name : name);
+    }
+
+    func _withCookie(gebweb.Request request, dict<string, any> response, string name, string value, int seconds): dict<string, any> {
+        bool secure = request.isSecure();
+        return authflows.appendCookie(
+            response,
+            "${secure ? HOST_PREFIX + name : name}=${value}; Path=/; Max-Age=${seconds}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}"
+        );
+    }
+
+    /* ----- users and apps ----- */
+
+    func _describe(string subject, list<string> scopes): any {
+        let users = this.flows().users;
+        let user = users.findById(subject);
+        if (user == null) {
+            return null;
+        }
+        if (this._claims != null) {
+            return async.call(this._claims as callable, user, scopes);
+        }
+        return scopes.contains("email") ? {"email": users.emailOf(user), "email_verified": users.isVerified(user)} : {};
+    }
+
+    /** What each scope allows, in words for the user. */
+    func permissions(list<string> scopes): list<string> {
+        return [(this._permissions[scope] ?? scope) as string for scope in scopes];
+    }
+
+    /** The apps a user has let in: `clientId`, `name`, `scopes`, `permissions`, `resource` and `since`. */
+    func apps(string userId): list<dict<string, any>> {
+        list<dict<string, any>> out = [];
+        for (row in this.store.consents(userId)) {
+            let client = this.site.client(row["clientId"] as string);
+            row["name"] = client == null ? row["clientId"] : client.name;
+            row["permissions"] = this.permissions(
+                [scope as string for scope in row["scopes"] as list<any>]
+            );
+            out.push(row);
+        }
+        return out;
+    }
+
+    /** Ends one app's access. It has to ask the user again. */
+    func removeApp(string userId, string clientId): void {
+        this.store.forgetConsent(userId, clientId);
+        this.tell(this.site.disconnect(userId, clientId));
+    }
+
+    /** Ends every app's access for now, such as when you disable an account. What the user agreed to is kept. */
+    func disconnect(string userId): void {
+        this.tell(this.site.disconnect(userId));
+    }
+
+    /** Ends every app's access and forgets what the user agreed to. Call it when you delete the user. */
+    func forgetUser(string userId): void {
+        this.disconnect(userId);
+        this.store.forgetConsent(userId);
+    }
+
+    /** Sends logout notices from the job queue, or in the background when there is none. */
+    func tell(list<dict<string, any>> notices): void {
+        for (notice in notices) {
+            if (this._queued) {
+                gebweb.enqueue(this.app(), LOGOUT_JOB, notice);
+            } else {
+                let self = this;
+                async.run(func(): void {
+                    self._deliver(notice);
+                });
+            }
+        }
+    }
+
+    func _deliver(dict<string, any> notice): void {
+        for (wait in TRIES) {
+            datetime.sleep(wait * 1000);
+            try {
+                if (this.site.deliver(notice)) {
+                    return;
+                }
+            } catch (Error e) {
+                log.error(gebweb.logger(this.app()), "gebweb-oidc-provider: ${e.message}");
+            }
+        }
+        log.warn(
+            gebweb.logger(this.app()),
+            "gebweb-oidc-provider: ${notice["clientId"]} did not confirm a logout"
+        );
+    }
+}
+
+/* Changes where a finished sign-in leads: a redirect, or the `redirect` that JSON sign-ins answer with. */
+func sendTo(dict<string, any> response, string path): dict<string, any> {
+    let headers = ((response["headers"] ?? {}) as dict<string, any>).copy();
+    if (headers.contains("Location")) {
+        headers["Location"] = path;
+        response["headers"] = headers;
+        return response;
+    }
+    try {
+        let body = json.parse("${response["body"]}");
+        if (body instanceof dict && (body as dict<string, any>).contains("redirect")) {
+            (body as dict<string, any>)["redirect"] = path;
+            response["body"] = json.stringify(body);
+        }
+    } catch (Error e) {
+        /* Not JSON, so there is nothing to change. */
+    }
+    return response;
+}
+
+func pathOption(dict<string, any> opts, string name, string fallback): string {
+    let value = opts[name] ?? fallback;
+    if (!(value instanceof string) || !(value as string).matchesRegex("^/([^/\\\\].*)?$")) {
+        throw ValueError("ProviderPlugin: ${name} must be a path on this site");
+    }
+    return value as string;
+}

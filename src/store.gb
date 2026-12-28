@@ -1,0 +1,307 @@
+module gebweb_oidc_provider.store;
+import crypt;
+import db;
+import geboidc.grants as grants;
+import geboidc.keys as keys;
+import gebweb.transactions as transactions;
+import json;
+import secrets;
+
+const list<string> TABLES = [
+    "CREATE TABLE IF NOT EXISTS gebweb_oidc_keys (id VARCHAR(64) NOT NULL PRIMARY KEY, kid VARCHAR(255) NOT NULL, alg VARCHAR(16) NOT NULL, active_at BIGINT NOT NULL, private_key TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_oidc_grants (id VARCHAR(64) NOT NULL PRIMARY KEY, client_id TEXT NOT NULL, user_id VARCHAR(255) NOT NULL, session_id VARCHAR(64) NOT NULL, is_offline INT NOT NULL, created_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_oidc_tokens (id VARCHAR(64) NOT NULL PRIMARY KEY, kind VARCHAR(32) NOT NULL, grant_id VARCHAR(64) NOT NULL, data TEXT NOT NULL, is_used INT NOT NULL, expires_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_oidc_consents (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id VARCHAR(255) NOT NULL, client_id TEXT NOT NULL, resource TEXT NOT NULL, scopes TEXT NOT NULL, created_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_oidc_pending (id VARCHAR(64) NOT NULL PRIMARY KEY, kind VARCHAR(32) NOT NULL, data TEXT NOT NULL, expires_at BIGINT NOT NULL)",
+];
+
+const dict<string, string> INDEXES = {
+    "gebweb_oidc_grants_user": "gebweb_oidc_grants (user_id)",
+    "gebweb_oidc_tokens_grant": "gebweb_oidc_tokens (grant_id)",
+    "gebweb_oidc_tokens_expiry": "gebweb_oidc_tokens (expires_at)",
+    "gebweb_oidc_consents_user": "gebweb_oidc_consents (user_id)",
+    "gebweb_oidc_pending_expiry": "gebweb_oidc_pending (expires_at)",
+};
+
+/** Creates this package's tables when they are missing. Safe to call at every start. */
+export func install(db.Connection conn): void {
+    for (sql in TABLES) {
+        conn.exec(sql);
+    }
+    for (name, target in INDEXES) {
+        if (conn.driver() != "mysql") {
+            conn.exec("CREATE INDEX IF NOT EXISTS ${name} ON ${target}");
+            continue;
+        }
+        let found = conn.query("SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ?", name).all();
+        if (found.isEmpty()) {
+            conn.exec("CREATE INDEX ${name} ON ${target}");
+        }
+    }
+}
+
+/* What the stores below share. `connection` returns a `StoreConnection`. */
+class Tables {
+    callable _connection;
+
+    func Tables(callable connection) {
+        this._connection = connection;
+    }
+
+    func sql(): transactions.StoreConnection {
+        return (this._connection)() as transactions.StoreConnection;
+    }
+
+    /* False when the row already exists. Any other failure is an error, not a duplicate. */
+    func insert(string table, string id, string sql, any ... args): bool {
+        if (this.sql().tryExec(sql, ...args)) {
+            return true;
+        }
+        if (this.sql().queryOne("SELECT id FROM ${table} WHERE id = ?", id) == null) {
+            throw RuntimeError("gebweb-oidc-provider: could not write to ${table}");
+        }
+        return false;
+    }
+
+    /* Runs a statement that must stand even if the request is rolled back, and returns how many rows it changed. */
+    func durably(string sql, any ... args): int {
+        let done = this.sql().durable(
+            func(transactions.StoreConnection on): any { return on.exec(sql, ...args); }
+        );
+        return (done as dict<string, any>)["rowsAffected"] as int;
+    }
+}
+
+/** Signing keys, already encrypted, in the app's database. */
+export class SqlKeyStore extends Tables implements keys.KeyStore {
+    func SqlKeyStore(callable connection) {
+        parent(connection);
+    }
+
+    func keys(): list<dict<string, any>> {
+        return [{
+            "slot": row["id"],
+            "kid": row["kid"],
+            "alg": row["alg"],
+            "activeAt": row["active_at"],
+            "privateKey": row["private_key"],
+        } for row in this.sql().query("SELECT id, kid, alg, active_at, private_key FROM gebweb_oidc_keys").all()];
+    }
+
+    func add(dict<string, any> record): bool {
+        return this.insert(
+            "gebweb_oidc_keys",
+            record["slot"] as string,
+            "INSERT INTO gebweb_oidc_keys (id, kid, alg, active_at, private_key) VALUES (?, ?, ?, ?, ?)",
+            record["slot"],
+            record["kid"],
+            record["alg"],
+            record["activeAt"],
+            record["privateKey"]
+        );
+    }
+
+    func remove(string kid): void {
+        this.sql().exec("DELETE FROM gebweb_oidc_keys WHERE kid = ?", kid);
+    }
+}
+
+/** Codes, tokens and approvals in the app's database. */
+export class SqlGrantStore extends Tables implements grants.GrantStore {
+    func SqlGrantStore(callable connection) {
+        parent(connection);
+    }
+
+    func start(dict<string, any> grant): void {
+        this.sql().exec(
+            "INSERT INTO gebweb_oidc_grants (id, client_id, user_id, session_id, is_offline, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            grant["id"],
+            grant["clientId"],
+            grant["subject"],
+            grant["session"],
+            grant["offline"] as bool ? 1 : 0,
+            grant["createdAt"]
+        );
+    }
+
+    func save(dict<string, any> token): bool {
+        return this.insert(
+            "gebweb_oidc_tokens",
+            token["key"] as string,
+            "INSERT INTO gebweb_oidc_tokens (id, kind, grant_id, data, is_used, expires_at) VALUES (?, ?, ?, ?, 0, ?)",
+            token["key"],
+            token["kind"],
+            token["grantId"],
+            token["data"],
+            token["expiresAt"]
+        );
+    }
+
+    func find(string kind, string key): ?dict<string, any> {
+        let row = this.sql().queryOne(
+            "SELECT grant_id, data, is_used, expires_at FROM gebweb_oidc_tokens WHERE id = ? AND kind = ?",
+            key,
+            kind
+        );
+        if (row == null) {
+            return null;
+        }
+        return {
+            "key": key,
+            "kind": kind,
+            "grantId": row["grant_id"],
+            "data": row["data"],
+            "expiresAt": row["expires_at"],
+            "used": row["is_used"] != 0,
+        };
+    }
+
+    func use(string key): bool {
+        return this.durably("UPDATE gebweb_oidc_tokens SET is_used = 1 WHERE id = ? AND is_used = 0", key) == 1;
+    }
+
+    func end(string grantId): void {
+        this.durably("DELETE FROM gebweb_oidc_grants WHERE id = ?", grantId);
+    }
+
+    func isLive(string grantId): bool {
+        return this.sql().queryOne("SELECT id FROM gebweb_oidc_grants WHERE id = ?", grantId) != null;
+    }
+
+    func forUser(string subject): list<dict<string, any>> {
+        return [{
+            "id": row["id"],
+            "clientId": row["client_id"],
+            "subject": subject,
+            "session": row["session_id"],
+            "offline": row["is_offline"] != 0,
+            "createdAt": row["created_at"],
+        } for row in this.sql().query("SELECT id, client_id, session_id, is_offline, created_at FROM gebweb_oidc_grants WHERE user_id = ?", subject).all()];
+    }
+
+    func purge(int time): void {
+        this.sql().exec("DELETE FROM gebweb_oidc_tokens WHERE expires_at < ?", time);
+        /* A grant is recorded just before its first token. */
+        this.sql().exec(
+            "DELETE FROM gebweb_oidc_grants WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM gebweb_oidc_tokens WHERE gebweb_oidc_tokens.grant_id = gebweb_oidc_grants.id)",
+            time
+        );
+    }
+}
+
+/** What users agreed to, who is signed in where, and unfinished requests. */
+export class Store extends Tables {
+    callable _now;
+
+    func Store(callable connection, callable now) {
+        parent(connection);
+        this._now = now;
+    }
+
+    func now(): int {
+        return (this._now)() as int;
+    }
+
+    /** Keeps `data` for `seconds` and returns the secret that retrieves it. */
+    func put(string kind, dict<string, any> data, int seconds): string {
+        string token = secrets.randomHex(32);
+        int now = this.now();
+        this.sql().exec("DELETE FROM gebweb_oidc_pending WHERE expires_at <= ?", now);
+        this.sql().exec(
+            "INSERT INTO gebweb_oidc_pending (id, kind, data, expires_at) VALUES (?, ?, ?, ?)",
+            crypt.sha256(token),
+            kind,
+            json.stringify(data),
+            now + seconds
+        );
+        return token;
+    }
+
+    /** Replaces the data behind a token that is still good. */
+    func renew(string token, dict<string, any> data, int seconds): void {
+        this.sql().exec(
+            "UPDATE gebweb_oidc_pending SET data = ?, expires_at = ? WHERE id = ?",
+            json.stringify(data),
+            this.now() + seconds,
+            crypt.sha256(token)
+        );
+    }
+
+    func get(string kind, ?string token): ?dict<string, any> {
+        if (token == null) {
+            return null;
+        }
+        let row = this.sql().queryOne(
+            "SELECT data FROM gebweb_oidc_pending WHERE id = ? AND kind = ? AND expires_at > ?",
+            crypt.sha256(token),
+            kind,
+            this.now()
+        );
+        return row == null ? null : json.parse(row["data"] as string) as dict<string, any>;
+    }
+
+    /** As `get`, and deletes it. Of two requests with the same token only one gets the data. */
+    func take(string kind, ?string token): ?dict<string, any> {
+        let found = this.get(kind, token);
+        if (found == null) {
+            return null;
+        }
+        return this.durably("DELETE FROM gebweb_oidc_pending WHERE id = ?", crypt.sha256(token as string)) == 1 ? found : null;
+    }
+
+    /* ----- consent ----- */
+
+    /** Whether the user agreed before to give this client all of these scopes for this resource. */
+    func consented(string userId, string clientId, ?string resource, list<string> scopes): bool {
+        let known = this._scopes(consentKey(userId, clientId, resource));
+        return known != null && scopes.all(func(string scope): bool { return known.contains(scope); });
+    }
+
+    func _scopes(string id): ?list<any> {
+        let row = this.sql().queryOne("SELECT scopes FROM gebweb_oidc_consents WHERE id = ?", id);
+        return row == null ? null : json.parse(row["scopes"] as string) as list<any>;
+    }
+
+    func consent(string userId, string clientId, ?string resource, list<string> scopes): void {
+        string id = consentKey(userId, clientId, resource);
+        if (this._scopes(id) == null && this.insert("gebweb_oidc_consents", id, "INSERT INTO gebweb_oidc_consents (id, user_id, client_id, resource, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)", id, userId, clientId, resource ?? "", json.stringify(scopes), this.now())) {
+            return;
+        }
+        list<any> all = this._scopes(id) ?? [];
+        for (scope in scopes) {
+            if (!all.contains(scope)) {
+                all.push(scope);
+            }
+        }
+        this.sql().exec(
+            "UPDATE gebweb_oidc_consents SET scopes = ? WHERE id = ?",
+            json.stringify(all),
+            id
+        );
+    }
+
+    /** The apps a user agreed to: `clientId`, `resource`, `scopes` and `since`, oldest first. */
+    func consents(string userId): list<dict<string, any>> {
+        return [{
+            "clientId": row["client_id"],
+            "resource": row["resource"],
+            "scopes": json.parse(row["scopes"] as string),
+            "since": row["created_at"],
+        } for row in this.sql().query("SELECT client_id, resource, scopes, created_at FROM gebweb_oidc_consents WHERE user_id = ? ORDER BY created_at, id", userId).all()];
+    }
+
+    func forgetConsent(string userId, string clientId = ""): void {
+        for (row in this.consents(userId)) {
+            if (clientId.isEmpty() || row["clientId"] == clientId) {
+                this.sql().exec(
+                    "DELETE FROM gebweb_oidc_consents WHERE id = ?",
+                    consentKey(userId, row["clientId"] as string, row["resource"] as string)
+                );
+            }
+        }
+    }
+}
+
+func consentKey(string userId, string clientId, ?string resource): string {
+    return crypt.sha256(json.stringify([userId, clientId, resource ?? ""]));
+}
